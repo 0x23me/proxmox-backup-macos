@@ -11,6 +11,8 @@ class ProxmoxBackupClient < Formula
   depends_on :macos
 
   def install
+    # Homebrew's OpenSSL, not the copy the client otherwise builds from source.
+    ENV["OPENSSL_NO_VENDOR"] = "1"
     ENV["OPENSSL_DIR"] = Formula["openssl@3"].opt_prefix
     ENV["ZSTD_SYS_USE_PKG_CONFIG"] = "1"
     system "/usr/bin/python3", "scripts/macos/apply-patches.py"
