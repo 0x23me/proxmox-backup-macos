@@ -11,7 +11,9 @@
 # - takes cargo and rustc from PATH, or from nixpkgs when there are none.
 # OpenSSL and zstd are built from source (the openssl crate's `vendored` feature, zstd-sys's
 # bundled copy) and linked into the client, so it needs neither at run time. Everything is
-# built for MACOSX_DEPLOYMENT_TARGET, macOS 15 unless set. Output goes to native-target/.
+# built for MACOSX_DEPLOYMENT_TARGET, macOS 15 unless set. OpenSSL's own folder is macOS's
+# /etc/ssl, so the client finds the system's root certificates there (cert.pem) by itself.
+# Output goes to native-target/.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
@@ -26,6 +28,6 @@ subcommand="$1"; shift
 # What `proxmox-backup-client version` reports as repoid: the commit, marked when files differ from it.
 repoid="$(git -C "$root" rev-parse HEAD)$(git -C "$root" diff --quiet --ignore-submodules HEAD || echo -dirty)"
 env -i HOME="$HOME" REPOID="$repoid" PATH="$tools:/usr/bin:/bin:/usr/sbin:/sbin" SSL_CERT_FILE=/etc/ssl/cert.pem \
-    MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}" \
+    MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}" OPENSSL_CONFIG_DIR=/etc/ssl \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/clang CC=/usr/bin/clang AR=/usr/bin/ar \
     cargo "$subcommand" --locked --manifest-path "$root/Cargo.toml" --target-dir "$root/native-target" "$@"
