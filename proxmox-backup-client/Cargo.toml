@@ -46,4 +46,6 @@ pbs-pxar-fuse.workspace = true
 proxmox-systemd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# OpenSSL built from source and linked in, for the macOS that scripts/macos/cargo.sh targets.
+openssl = { workspace = true, features = [ "vendored" ] }
 tempfile.workspace = true

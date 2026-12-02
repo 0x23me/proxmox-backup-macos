@@ -12,8 +12,8 @@ This is an experimental port, not an official Proxmox release.
 The objective is a native CLI retaining Linux backup command syntax, PBS
 deduplication and client-side encryption, with explicit handling of macOS
 filesystem metadata. Docker and a Linux guest are not runtime requirements.
-OpenSSL and zstd for native development come from Homebrew; Darwin filesystem
-and ACL operations should use the system APIs.
+OpenSSL and zstd are built from source and linked in; Darwin filesystem and ACL
+operations should use the system APIs.
 
 Implemented so far:
 
@@ -49,10 +49,10 @@ Intel and older macOS versions have not been verified.
 
 ## Build and use
 
-Build prerequisites are Rust, OpenSSL 3, zstd and pkg-config (Homebrew packages
-`rust`, `openssl@3`, `zstd`, `pkgconf`). With `just build` (which runs
-`scripts/macos/cargo.sh`) OpenSSL and zstd are linked into the client, so it needs neither
-on the Mac it runs on; it then needs the macOS version Homebrew built them for, or newer.
+Build prerequisites are Rust and Apple's command line tools. `just build` (which runs
+`scripts/macos/cargo.sh`) builds OpenSSL and zstd from source and links them into the client,
+so it needs neither on the Mac it runs on. Everything is built for macOS 15, so the client runs
+on macOS 15 or newer; set `MACOSX_DEPLOYMENT_TARGET` for another version.
 Initialize pinned Git submodules and run
 `python3 scripts/macos/apply-patches.py`. Cargo must run from outside the source
 tree with an explicit manifest to avoid upstream's Debian registry redirect.
