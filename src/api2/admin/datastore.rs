@@ -29,7 +29,6 @@ use proxmox_rrd_api_types::{RrdMode, RrdTimeframe};
 use proxmox_schema::*;
 use proxmox_sortable_macro::sortable;
 use proxmox_sys::fs::{CreateOptions, file_read_firstline, file_read_optional_string};
-use proxmox_time::CalendarEvent;
 use proxmox_worker_task::WorkerTaskContext;
 
 use pxar::EntryKind;
@@ -65,7 +64,9 @@ use pbs_datastore::{
     ensure_datastore_is_mounted, task_tracking,
 };
 use pbs_tools::json::required_string_param;
-use proxmox_rest_server::{WorkerTask, formatter, worker_is_active};
+use proxmox_rest_server::{
+    WorkerTask, formatter, upid_read_status, worker_is_active, worker_is_active_local,
+};
 
 use crate::api2::backup::optional_ns_param;
 use crate::api2::node::rrd::create_value_from_rrd;
@@ -1268,44 +1269,39 @@ pub(crate) fn garbage_collection_status_unchecked(
     };
 
     let datastore = DataStore::lookup_datastore(lookup_with(&store, Operation::Read))?;
-    let status_in_memory = datastore.last_gc_status();
+    let mut status_in_memory = datastore.last_gc_status();
 
-    let mut last = proxmox_time::epoch_i64();
+    let computed_schedule: JobScheduleStatus =
+        compute_schedule_status("garbage_collection", &store, info.schedule.as_deref())?;
 
-    let jobtype = "garbage_collection";
+    let calc_duration = |starttime: i64, endtime: i64| -> Option<i64> {
+        endtime.checked_sub(starttime).filter(|&d| d >= 0)
+    };
 
-    if let Some(ref upid) = status_in_memory.upid {
-        let computed_schedule: JobScheduleStatus =
-            compute_schedule_status(jobtype, &store, Some(upid))?;
-
-        if let Some(endtime) = computed_schedule.last_run_endtime {
-            last = endtime;
-            if let Ok(parsed_upid) = upid.parse::<UPID>() {
-                info.duration = Some(endtime - parsed_upid.starttime);
-            }
+    if let Some(upid) = &computed_schedule.last_run_upid {
+        if let (Some(endtime), Ok(parsed_upid)) =
+            (computed_schedule.last_run_endtime, upid.parse::<UPID>())
+        {
+            info.duration = calc_duration(parsed_upid.starttime, endtime);
         }
 
-        info.next_run = computed_schedule.next_run;
         info.last_run_endtime = computed_schedule.last_run_endtime;
         info.last_run_state = computed_schedule.last_run_state;
-    } else if let Err(err) = JobState::load(jobtype, &store) {
-        log::error!("could not open statefile for {store}: {err}");
+        status_in_memory.upid = Some(upid.clone());
+    } else if let Some(upid) = &status_in_memory.upid {
+        if let Ok(parsed_upid) = upid.parse::<UPID>() {
+            if !worker_is_active_local(&parsed_upid) {
+                if let Ok(task_state) = upid_read_status(&parsed_upid) {
+                    let endtime = task_state.endtime();
+                    info.duration = calc_duration(parsed_upid.starttime, endtime);
+                    info.last_run_endtime = Some(endtime);
+                    info.last_run_state = Some(task_state.to_string());
+                }
+            }
+        }
     }
 
-    info.next_run = info
-        .schedule
-        .as_ref()
-        .and_then(|s| {
-            s.parse::<CalendarEvent>()
-                .map_err(|err| log::error!("{err}"))
-                .ok()
-        })
-        .and_then(|e| {
-            e.compute_next_event(last)
-                .map_err(|err| log::error!("{err}"))
-                .ok()
-        })
-        .and_then(|ne| ne);
+    info.next_run = computed_schedule.next_run;
 
     info.status = status_in_memory;
 
@@ -1370,9 +1366,21 @@ pub(crate) fn list_datastores_checked(
                 .map(|c| c.ty.unwrap_or_default())
                 .unwrap_or_default();
 
+            // Multi-line comments may contain markdown. List views show only a summary, so pass on
+            // the first non-empty line, capped to the 128 characters that `DataStoreListItem`'s
+            // single-line comment schema declares.
+            let comment = store_config.comment.filter(|_| allowed).map(|c| {
+                c.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(128)
+                    .collect()
+            });
+
             list.push(DataStoreListItem {
                 store: store.clone(),
-                comment: store_config.comment.filter(|_| allowed),
+                comment,
                 mount_status,
                 maintenance: store_config.maintenance_mode,
                 backend_type,
@@ -1453,7 +1461,7 @@ pub fn download_file(
             tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
                 .map_ok(|bytes| bytes.freeze())
                 .map_err(move |err| {
-                    eprintln!("error during streaming of '{:?}' - {}", &path, err);
+                    eprintln!("error during streaming of '{:?}' - {}", path, err);
                     err
                 });
         let body = Body::wrap_stream(payload);
@@ -2803,7 +2811,7 @@ async fn do_unmount(store: String, auth_id: Authid, to_stdout: bool) -> Result<V
             sock,
             &format!(
                 "{{\"command\":\"update-datastore-cache\",\"args\":\"{}\"}}\n",
-                &store
+                store
             ),
         )
         .await;

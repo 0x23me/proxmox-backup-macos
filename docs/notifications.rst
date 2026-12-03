@@ -195,63 +195,204 @@ Notification Matchers
 
 Notification matchers route notifications to notification targets based on
 their matching rules. These rules can match certain properties of a
-notification, such as the timestamp (``match-calendar``), the severity of the
-notification (``match-severity``) or metadata fields (``match-field``). If a
-notification is matched by a matcher, all targets configured for the matcher
-will receive the notification.
+notification, such as the timestamp, the severity of the notification or
+metadata fields, as well as arbitrary combinations of these. If a notification
+is matched by a matcher, all targets configured for the matcher will receive
+the notification.
 
-An arbitrary number of matchers can be created, each with with their own
-matching rules and targets to notify. Every target is notified at most once for
-every notification, even if the target is used in multiple matchers.
+An arbitrary number of matchers can be created, each with their own match rules
+and targets to notify. Every target is notified at most once for every
+notification, even if the target is used in multiple matchers.
 
-A matcher without rules matches any notification; the configured targets will
-always be notified.
+Match Rules
+^^^^^^^^^^^
+
+Notification matchers can be configured in the GUI under *Configuration →
+Notifications*. Matchers can be created, modified and deleted from this view.
+
+When editing a matcher, match rules can be edited under the *Match Rules* tab.
+Rules are represented as a tree. Each tree node can either match on properties
+of a notification (fields, severity or timestamp) or combine the results of
+child nodes (e.g. *All sub-rules match*). Combinator nodes can be nested, which
+makes it possible to compose arbitrarily complex matching behavior.
+
+The following node types are available:
+
+* **Always match**: Match any notification.
+
+* **All sub-rules match**: All direct children of this node must match.
+
+* **At least one sub-rule matches**: At least one direct child of this node
+  must match.
+
+* **Exactly one sub-rule matches**: Exactly one direct child of this node must
+  match.
+
+* **Match Field**: Match a metadata field of a notification. This node can
+  either match if the field value matches one of the values provided, or,
+  alternatively, if it matches a regular expression. Available fields are
+  listed in :ref:`notification_events`.
+
+* **Match Calendar**: Check if the timestamp of a notification is within a
+  configured time range, based on a selection of weekdays and one contiguous
+  time range within each day (e.g. Monday to Friday, 09:00 to 17:00). If
+  multiple time ranges within a day must be matched, use an **At least one
+  sub-rule matches** node with one **Match Calendar** child per time range.
+
+* **Match Severity**: Match the severity of a notification. The following
+  severity levels are available: ``info``, ``notice``, ``warning``, ``error``
+  and ``unknown``. Each **Match Severity** node can specify multiple severity
+  levels it matches on, for instance ``info`` and ``notice``.
+
+Each node in the tree can be inverted by checking **Invert Rule**. For instance,
+for a **Match Severity** node matching on ``info``, checking **Invert Rule**
+lets the node match on ``notice``, ``warning``, ``error`` and ``unknown``.
+
+Under the *Targets to Notify* tab, one or more notification targets can be
+selected. All selected targets are notified if a notification is matched.
+
+Matcher Configuration Options
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+This section gives an overview of the options used by matchers in the
+configuration file and in the API.
+
+The following options are used in configuration entries for matchers:
+
+* ``target``: Determine which target should be notified if the matcher
+  matches. Can be used multiple times to notify multiple targets.
+* ``disable``: Don't evaluate this matcher.
+* ``comment``: Comment for this matcher.
+* The matching behavior is defined either by the ``expression`` option or by
+  the deprecated options below; the two cannot be combined.
+
+  * Expression-based matchers (preferred):
+
+    * ``expression``: Ruleset for this matcher as a single JSON-serialized
+      object (:ref:`notification_match_expression_reference`).
+
+  * Deprecated matcher options:
+
+    * ``invert-match``: Inverts the result of the whole matcher.
+    * ``mode``: Determines how the individual match rules are evaluated to
+      compute the result for the whole matcher. If set to ``all``, all
+      matching rules must match. If set to ``any``, at least one rule must
+      match. Defaults to ``all``.
+
+    * ``match-calendar``: Match the notification's timestamp against a
+      schedule. Days can be specified as an inclusive range (e.g.
+      ``mon..wed``) or enumerated (e.g. ``mon,wed,sat``). If no days are
+      specified, the time range applies to every day of the week (e.g.
+      ``08:00-12:00``). Examples:
+
+      * ``match-calendar mon..wed 9-12``
+      * ``match-calendar mon,wed,sat 08:15-12:35``
+      * ``match-calendar 04:15-16:35``
+
+    * ``match-field``: Match a notification's metadata field, either against
+      a list of matched values, or as a regular expression. If the field does
+      not exist, the notification will not be matched. Examples:
+
+      * ``match-field exact:type=gc``
+      * ``match-field exact:type=prune,verify``
+      * ``match-field regex:datastore=^backup-.*$``
+
+    * ``match-severity``: Match the notification's severity. Examples:
+
+      * ``match-severity error``
+      * ``match-severity warning,error,unknown``
+
+A matcher without any matching rules always matches; the configured targets
+will always be notified.
+
+Starting with Proxmox Backup Server 4.3, match rules created and edited via the
+GUI are stored as a single option ``expression`` in the respective matcher
+configuration entry. The previously used options (``match-field``,
+``match-calendar``, ``match-severity``, ``mode`` and ``invert-match``) will
+continue to be supported at least until the next major release.
+
+.. NOTE:: Any existing matcher will be migrated to use the newer ``expression``
+   option when edited through the GUI.
 
 See :ref:`notifications.cfg` for all configuration options.
 
-Calendar Matching Rules
-^^^^^^^^^^^^^^^^^^^^^^^
-A calendar matcher matches a notification's timestamp.
+.. _notification_match_expression_reference:
 
-Examples:
+Match Expression Reference
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* ``match-calendar 8-12``
-* ``match-calendar 8:00-15:30``
-* ``match-calendar mon-fri 9:00-17:00``
-* ``match-calendar sun,tue-wed,fri 9-17``
+This section describes the representation used to encode rules in the
+``expression`` parameter.
 
-Field Matching Rules
-^^^^^^^^^^^^^^^^^^^^
-Notifications have a selection of metadata fields that can be matched. When
-using ``exact`` as a matching mode, a ``,`` can be used as a separator. The
-matching rule then matches if the metadata field has **any** of the specified
-values.
+The ``expression`` option contains a JSON-formatted tree structure of rules,
+with leaf nodes matching on the properties of a notification (``field``,
+``severity``, ``calendar``) or representing constants (``constant``).
+Intermediate nodes and the root node encode the relationship between them
+(``all-of``, ``any-of``, ``one-of``, ``not``).
 
-Examples:
+============ ======================================================== ========= ===============================
+Node Type    Description                                              Leaf Node Example
+============ ======================================================== ========= ===============================
+``all-of``   Match if all child nodes match                           No        ``{"all-of": [<expr>]}``
+``any-of``   Match if any child node matches                          No        ``{"any-of": [<expr>]}``
+``one-of``   Match if exactly one child node matches                  No        ``{"one-of": [<expr>]}``
+``not``      Invert the result of a single child node                 No        ``{"not": <expr>}``
+``constant`` Always or never matches, depending on the boolean value  Yes       ``{"constant": true|false}``
+``match``    Match on a property of a notification                    Yes       ``{"match": <match-expr>}``
+============ ======================================================== ========= ===============================
 
-* ``match-field exact:type=gc`` Only match notifications for garbage collection
-  jobs
-* ``match-field exact:type=prune,verify`` Match prune job and verification job
-  notifications.
-* ``match-field regex:datastore=^backup-.*$`` Match any datastore starting with
-  ``backup``.
+``match`` leaf nodes can have the following variants (``<match-expr>``):
 
-If a notification does not have the matched field, the rule will **not** match.
-For instance, a ``match-field regex:datastore=.*`` directive will match any
-notification that has a ``datastore`` metadata field, but will not match if the
-field does not exist.
+============ =========================================================================== ===================================================================
+Match Type   Description                                                                 Example
+============ =========================================================================== ===================================================================
+``calendar`` Check if the notification's timestamp is within a configured time range     ``{"type": "calendar", "schedule": "mon..fri 9-17"}``
+``field``    Check a notification's fields against a regex or a list of permitted values ``{"type": "field", "field": "job-id", "values": ["a", "b"]}`` or
+                                                                                         ``{"type": "field", "field": "datastore", "regex": "^backup-.*$"}``
+``severity`` Check a notification's severity against a list of permitted values          ``{"type": "severity", "severities": ["info", "notice"]}``
+============ =========================================================================== ===================================================================
 
-Severity Matching Rules
-^^^^^^^^^^^^^^^^^^^^^^^
-A notification has a associated severity that can be matched.
+A pretty-printed, full example of a non-trivial expression is shown below. It
+encodes an expression matching on garbage collection jobs (``gc``), but only
+within a given time range (``mon..fri 09:00-17:00``) or if it has a severity of
+``warning`` or ``error``. In the API and configuration file, the JSON is
+expected to be stored as a single line, as the value of the ``expression``
+option; the line breaks and indentation are only for demonstration purposes.
 
-Examples:
+.. code-block:: json
 
-* ``match-severity error``: Only match errors
-* ``match-severity warning,error``: Match warnings and error
-
-The following severities are in use:
-``info``, ``notice``, ``warning``, ``error``, ``unknown``.
+  {
+    "all-of": [
+      {
+        "any-of": [
+          {
+            "match": {
+              "type": "calendar",
+              "schedule": "mon..fri 09:00-17:00"
+            }
+          },
+          {
+            "match": {
+              "type": "severity",
+              "severities": [
+                "warning",
+                "error"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "match": {
+          "type": "field",
+          "field": "type",
+          "values": [
+            "gc"
+          ]
+        }
+      }
+    ]
+  }
 
 .. _notification_events:
 
@@ -296,6 +437,52 @@ Metadata field       Description
 .. NOTE:: The daily task checking for any available system updates only sends
    notifications if the node has an active subscription.
 
+.. _notification_queue:
+
+Notification Queue
+------------------
+
+Notification events are not sent directly by the process that emits them.
+Instead, they are put into a local queue. The ``proxmox-backup`` service
+normally checks the queue every five seconds and sends all queued notifications
+one after another. Errors while sending, for example an unreachable mail server,
+are therefore logged to the system journal of that service, not to the task log
+of the job that emitted the event. Test notifications sent via the GUI or CLI
+are the exception: these are sent directly, so that the result can be shown.
+
+Logs for the ``proxmox-backup`` service can be viewed in the GUI under
+*Administration → Services*, by selecting the ``proxmox-backup`` service and
+clicking the *Service System Log* button. Alternatively, run
+``journalctl -u proxmox-backup``.
+
+If the service is shut down gracefully while sending a notification (e.g. due to
+a ``systemctl stop proxmox-backup``), the service attempts to finish sending
+before shutting down. If the service is stopped irregularly, e.g. due to a crash
+or being killed, it sends the notification again after it has been restarted.
+There can be up to 2 retries after the initial attempt, after which the
+notification is dropped. Targets that have already been notified during a prior
+attempt may be notified again. This retry limit applies to interrupted attempts.
+If the service cannot read its notification configuration, notifications stay
+queued and are retried later without counting toward the limit. Failed
+deliveries to individual targets, for example due to an unreachable email
+server, are not retried.
+
+The local notification queue is located at
+``/var/lib/proxmox-backup/notifications/queue``, with each queued notification
+being a file in this directory. Notification files follow the naming scheme
+``notification-<uuid>`` with an optional appended attempt counter, for instance
+``notification-46516f7e-7eb7-43e7-b776-6048f144a6fe`` for a freshly queued
+notification or ``notification-46516f7e-7eb7-43e7-b776-6048f144a6fe.attempt-1``
+for a notification that is either currently being handled or was interrupted
+during the first attempt.
+
+Generally, this directory should be empty if all queued notifications have been
+sent. Notification files with a ``.broken`` suffix indicate that the file could
+not be successfully handled by the ``proxmox-backup`` service, either due to
+invalid contents or other unexpected properties. The service appends the suffix
+to allow further investigation by the administrator. It is safe to remove
+``.broken`` files at any moment.
+
 System Mail Forwarding
 ----------------------
 Certain local system daemons, such as ``smartd``, send notification emails to
@@ -307,6 +494,11 @@ headers are forwarded as-is. For all other targets, the system tries to extract
 both a subject line and the main text body from the email content. In instances
 where emails solely consist of HTML content, they will be transformed into
 plain text format during this process.
+
+If Proxmox VE is installed on the same host, system mails are only handled by
+the notification system of Proxmox VE. Mails larger than 1 MiB are rejected and
+bounce. If a mail cannot be queued, the local mail system keeps it and tries
+again later.
 
 Permissions
 -----------

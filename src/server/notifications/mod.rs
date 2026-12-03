@@ -1,24 +1,35 @@
-use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use anyhow::Error;
+use anyhow::{Error, bail, format_err};
 use const_format::concatcp;
-use nix::unistd::Uid;
+use nix::fcntl::{OFlag, RenameFlags};
+use nix::sys::stat::Mode;
+use nix::unistd::{Gid, Uid};
 
-use proxmox_notify::context::pbs::PBS_CONTEXT;
+use proxmox_notify::context::pbs::PBSContext;
+use proxmox_notify::queue::{QueueConsumer, QueueSubmitter, QueueWorker};
+use proxmox_notify::{Context, EmailRecipient, Notification, Recipient, Severity};
 use proxmox_schema::ApiType;
-use proxmox_sys::fs::{CreateOptions, create_path};
+use proxmox_uuid::Uuid;
 
 use crate::tape::TapeNotificationMode;
 use pbs_api_types::{
     APTUpdateInfo, DataStoreConfig, DatastoreNotify, GarbageCollectionStatus, NotificationMode,
     Notify, SyncJobConfig, TapeBackupJobSetup, User, Userid, VerificationJobConfig,
 };
-use proxmox_notify::endpoints::sendmail::{SendmailConfig, SendmailEndpoint};
-use proxmox_notify::{Endpoint, Notification, Severity};
 
-const SPOOL_DIR: &str = concatcp!(pbs_buildcfg::PROXMOX_BACKUP_STATE_DIR, "/notifications");
+const NOTIFICATION_BASE_DIR: &str =
+    concatcp!(pbs_buildcfg::PROXMOX_BACKUP_STATE_DIR, "/notifications");
+const QUEUE_DIR_NAME: &str = "queue";
+const QUEUE_DIR: &str = concatcp!(NOTIFICATION_BASE_DIR, "/", QUEUE_DIR_NAME);
+
+const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
 
 mod template_data;
 
@@ -29,116 +40,252 @@ use template_data::{
     TapeLoadTemplateData, VerifyErrTemplateData, VerifyOkTemplateData,
 };
 
-/// Initialize the notification system by setting context in proxmox_notify
-pub fn init() -> Result<(), Error> {
-    proxmox_notify::context::set_context(&PBS_CONTEXT);
-    Ok(())
+static CONTEXT: OnceLock<Context> = OnceLock::new();
+
+/// Get a reference to the static notification context for PBS.
+pub fn context() -> &'static Context {
+    CONTEXT.get_or_init(|| Context::new(PBSContext))
 }
 
-/// Create the directory which will be used to temporarily store notifications
-/// which were sent from an unprivileged process.
-pub fn create_spool_dir() -> Result<(), Error> {
+/// Creates directories used for queuing notifications.
+pub fn create_notification_dirs() -> Result<(), Error> {
     let backup_user = proxmox_product_config::get_api_user();
-    let opts = CreateOptions::new()
-        .owner(backup_user.uid)
-        .group(backup_user.gid);
+    let priv_user = proxmox_product_config::get_priv_user();
 
-    create_path(SPOOL_DIR, None, Some(opts))?;
-    Ok(())
+    ensure_notification_dirs(
+        Path::new(NOTIFICATION_BASE_DIR),
+        priv_user.uid,
+        backup_user.uid,
+        backup_user.gid,
+    )
 }
 
-async fn send_queued_notifications() -> Result<(), Error> {
-    let mut read_dir = tokio::fs::read_dir(SPOOL_DIR).await?;
+/// Ensure the notification base directory and its queue subdirectory exist with the expected
+/// ownership and mode.
+///
+/// The queue is writable by anybody in the `backup` group, and the sticky bit keeps them from
+/// removing or replacing each other's notifications. Both the state directory and the notification
+/// base directory belong to the backup user, so each directory is opened without following
+/// symlinks and modified through that handle.
+fn ensure_notification_dirs(
+    base_dir_path: &Path,
+    priv_uid: Uid,
+    backup_uid: Uid,
+    backup_gid: Gid,
+) -> Result<(), Error> {
+    let base_created = match nix::unistd::mkdir(base_dir_path, Mode::from_bits_truncate(0o755)) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EEXIST) => false,
+        Err(err) => bail!("unable to create {} - {err}", base_dir_path.display()),
+    };
 
-    let mut notifications = Vec::new();
+    let base_dir = proxmox_sys::fd::open(base_dir_path, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| format_err!("unable to open {} - {err}", base_dir_path.display()))?;
 
-    while let Some(entry) = read_dir.next_entry().await? {
-        let path = entry.path();
-
-        if let Some(ext) = path.extension() {
-            if ext == "json" {
-                let p = path.clone();
-
-                let bytes = tokio::fs::read(p).await?;
-                let notification: Notification = serde_json::from_slice(&bytes)?;
-                notifications.push(notification);
-
-                // Currently, there is no retry-mechanism in case of failure...
-                // For retries, we'd have to keep track of which targets succeeded/failed
-                // to send, so we do not retry notifying a target which succeeded before.
-                tokio::fs::remove_file(path).await?;
-            }
-        }
+    if base_created {
+        nix::unistd::fchown(base_dir.as_raw_fd(), Some(backup_uid), Some(backup_gid)).map_err(
+            |err| format_err!("unable to set owner of {} - {err}", base_dir_path.display()),
+        )?;
     }
 
-    if notifications.is_empty() {
-        return Ok(());
+    ensure_queue_dir(
+        &base_dir,
+        &base_dir_path.join(QUEUE_DIR_NAME),
+        priv_uid,
+        backup_gid,
+    )
+}
+
+fn ensure_queue_dir(
+    base_dir: &OwnedFd,
+    queue_dir_path: &Path,
+    uid: Uid,
+    gid: Gid,
+) -> Result<(), Error> {
+    const QUEUE_DIR_MODE: u32 = 0o3770;
+
+    let created = match nix::sys::stat::mkdirat(
+        Some(base_dir.as_raw_fd()),
+        QUEUE_DIR_NAME,
+        Mode::from_bits_truncate(0o700),
+    ) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EEXIST) => false,
+        Err(err) => bail!("unable to create {} - {err}", queue_dir_path.display()),
+    };
+
+    let dir = proxmox_sys::fd::openat(base_dir, QUEUE_DIR_NAME, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| format_err!("unable to open {} - {err}", queue_dir_path.display()))?;
+    let stat = nix::sys::stat::fstat(dir.as_raw_fd())?;
+
+    let wrong_owner = stat.st_uid != uid.as_raw() || stat.st_gid != gid.as_raw();
+    let wrong_mode = (stat.st_mode & 0o7777) != QUEUE_DIR_MODE;
+
+    if !created && (wrong_owner || wrong_mode) {
+        log::warn!(
+            "fixing unexpected owner or mode of {}",
+            queue_dir_path.display()
+        );
     }
 
-    // Make sure that we send the oldest notification first
-    notifications.sort_unstable_by_key(|n| n.timestamp());
-
-    let res = tokio::task::spawn_blocking(move || {
-        let config = pbs_config::notifications::config()?;
-        for notification in notifications {
-            if let Err(err) = proxmox_notify::api::common::send(&config, &notification) {
-                log::error!("failed to send notification: {err}");
-            }
-        }
-
-        Ok::<(), Error>(())
-    })
-    .await?;
-
-    if let Err(e) = res {
-        log::error!("could not read notification config: {e}");
+    if wrong_owner {
+        nix::unistd::fchown(dir.as_raw_fd(), Some(uid), Some(gid)).map_err(|err| {
+            format_err!(
+                "unable to set owner of {} - {err}",
+                queue_dir_path.display()
+            )
+        })?;
     }
 
-    Ok::<(), Error>(())
+    // Set the mode after the owner, as changing the owner can clear the setgid bit.
+    if wrong_owner || wrong_mode {
+        nix::sys::stat::fchmod(dir.as_raw_fd(), Mode::from_bits_truncate(QUEUE_DIR_MODE)).map_err(
+            |err| format_err!("unable to set mode of {} - {err}", queue_dir_path.display()),
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Worker task to periodically send any queued notifications.
 pub async fn notification_worker() {
-    loop {
-        let delay_target = Instant::now() + Duration::from_secs(5);
+    let consumer = QueueConsumer::new(QUEUE_DIR);
 
-        if let Err(err) = send_queued_notifications().await {
-            log::error!("notification worker task error: {err}");
-        }
+    let worker = QueueWorker::builder(context().clone(), consumer)
+        .interval(Duration::from_secs(5))
+        .retry_attempts(2)
+        .build();
 
-        tokio::time::sleep_until(tokio::time::Instant::from_std(delay_target)).await;
+    tokio::select! {
+        _ = worker.run() => {}
+        _ = migrate_leftover_notifications_loop() => {}
     }
 }
 
-fn send_notification(notification: Notification) -> Result<(), Error> {
-    if nix::unistd::ROOT == Uid::current() {
-        let config = pbs_config::notifications::config()?;
-        proxmox_notify::api::common::send(&config, &notification)?;
-    } else {
-        let ser = serde_json::to_vec(&notification)?;
-        let path = Path::new(SPOOL_DIR).join(format!("{id}.json", id = notification.id()));
+/// Periodically move notifications from the old spool directory to the new queue.
+///
+/// After an upgrade, proxy processes running the old binary keep spooling notifications there
+/// until all of their worker tasks have finished, so checking only at startup is not enough.
+///
+/// FIXME: MAJOR VERSION: Remove
+async fn migrate_leftover_notifications_loop() {
+    loop {
+        match tokio::task::spawn_blocking(migrate_leftover_notifications).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => log::error!("failed to migrate notifications: {err:#}"),
+            Err(err) => log::error!("notification migration task failed: {err}"),
+        }
 
-        let backup_user = proxmox_product_config::get_api_user();
-        let opts = CreateOptions::new()
-            .owner(backup_user.uid)
-            .group(backup_user.gid);
-        proxmox_sys::fs::replace_file(path, &ser, opts, true)?;
-        log::info!("queued notification (id={id})", id = notification.id())
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+/// Move any left-over notifications from the old spool directory at
+/// /var/lib/proxmox-backup/notifications to the new queue
+/// at /var/lib/proxmox-backup/notifications/queue
+fn migrate_leftover_notifications() -> Result<(), Error> {
+    migrate_leftover_notifications_in(
+        Path::new(NOTIFICATION_BASE_DIR),
+        proxmox_product_config::get_priv_user().uid,
+    )
+}
+
+fn migrate_leftover_notifications_in(
+    base_dir_path: &Path,
+    expected_queue_uid: Uid,
+) -> Result<(), Error> {
+    // Open the spool directory and the queue subdirectory without following symlinks, as both
+    // reside in backup-owned parent directories.
+    let mut base_dir = nix::dir::Dir::open(base_dir_path, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| format_err!("unable to open {} - {err}", base_dir_path.display()))?;
+
+    let queue_dir_path = base_dir_path.join(QUEUE_DIR_NAME);
+    let queue_dir =
+        proxmox_sys::fd::openat(&base_dir, QUEUE_DIR_NAME, DIR_OPEN_FLAGS, Mode::empty())
+            .map_err(|err| format_err!("unable to open {} - {err}", queue_dir_path.display()))?;
+
+    let queue_stat = nix::sys::stat::fstat(queue_dir.as_raw_fd())?;
+    if queue_stat.st_uid != expected_queue_uid.as_raw() {
+        bail!(
+            "refusing to migrate notifications into {}: unexpected owner uid {}",
+            queue_dir_path.display(),
+            queue_stat.st_uid,
+        );
+    }
+
+    let base_fd = base_dir.as_raw_fd();
+    let queue_fd = queue_dir.as_raw_fd();
+    let mut migrated = false;
+
+    for entry in base_dir.iter().flatten() {
+        let Ok(file_name) = entry.file_name().to_str() else {
+            continue;
+        };
+
+        let Some((name, ext)) = file_name.split_once('.') else {
+            continue;
+        };
+
+        if ext != "json" {
+            continue;
+        }
+
+        let Ok(uuid) = Uuid::parse_str(name) else {
+            continue;
+        };
+
+        let target_name = format!("notification-{uuid}");
+
+        // The file is not read here, as the backup user owns the spool directory and could have
+        // put a symlink or a FIFO there. The queue worker opens queued files safely and sets aside
+        // those that are not valid notifications.
+        //
+        // Use renameat2 with RENAME_NOREPLACE on the open directory descriptors to stay atomic,
+        // avoid following symlinks in intermediate directories, and never overwrite an existing
+        // queued notification.
+        match nix::fcntl::renameat2(
+            Some(base_fd),
+            entry.file_name(),
+            Some(queue_fd),
+            target_name.as_str(),
+            RenameFlags::RENAME_NOREPLACE,
+        ) {
+            Ok(()) => {
+                migrated = true;
+                log::info!("moved notification {uuid} to new notification queue");
+            }
+            Err(err) => {
+                log::error!(
+                    "failed to migrate notification at '{p}' to new queue: {err:#}",
+                    p = base_dir_path.join(file_name).display()
+                );
+            }
+        }
+    }
+
+    if migrated {
+        for (fd, dir_path) in [
+            (queue_fd, queue_dir_path.as_path()),
+            (base_fd, base_dir_path),
+        ] {
+            if let Err(err) = nix::unistd::fsync(fd) {
+                if err != nix::errno::Errno::EINVAL {
+                    log::warn!(
+                        "failed to fsync {} after migrating notifications: {err}",
+                        dir_path.display()
+                    );
+                }
+            }
+        }
     }
 
     Ok(())
 }
 
-fn send_sendmail_legacy_notification(notification: Notification, email: &str) -> Result<(), Error> {
-    let endpoint = SendmailEndpoint {
-        config: SendmailConfig {
-            mailto: vec![email.into()],
-            ..Default::default()
-        },
-    };
+fn send_notification(notification: Notification) -> Result<(), Error> {
+    let writer = QueueSubmitter::new(QUEUE_DIR);
 
-    endpoint.send(&notification)?;
-
+    writer.submit(&notification)?;
     Ok(())
 }
 
@@ -158,50 +305,33 @@ pub fn send_gc_status(
     status: &GarbageCollectionStatus,
     result: &Result<(), Error>,
 ) -> Result<(), Error> {
-    let metadata = HashMap::from([
-        ("datastore".into(), datastore.into()),
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "gc".into()),
-    ]);
+    let Some(recipient) =
+        datastore_notification_recipient(datastore, |n| n.gc, Notify::Always, result.is_ok())
+    else {
+        return Ok(());
+    };
 
-    let notification = match result {
+    let builder = match result {
         Ok(()) => {
             let template_data = GcOkTemplateData::new(datastore.to_string(), status);
-            Notification::from_template(
-                Severity::Info,
-                "gc-ok",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("gc-ok", serde_json::to_value(template_data)?)
+                .severity(Severity::Info)
         }
         Err(err) => {
             let template_data = GcErrTemplateData::new(datastore.to_string(), format!("{err:#}"));
-            Notification::from_template(
-                Severity::Error,
-                "gc-err",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("gc-err", serde_json::to_value(template_data)?)
+                .severity(Severity::Error)
         }
     };
 
-    let (email, notify, mode) = lookup_datastore_notify_settings(datastore);
-    match mode {
-        NotificationMode::LegacySendmail => {
-            let notify = notify.gc.unwrap_or(Notify::Always);
+    let notification = builder
+        .field("type", "gc")
+        .field("datastore", datastore)
+        .field("hostname", proxmox_sys::nodename())
+        .recipient(recipient)
+        .build()?;
 
-            if notify == Notify::Never || (result.is_ok() && notify == Notify::Error) {
-                return Ok(());
-            }
-
-            if let Some(email) = email {
-                send_sendmail_legacy_notification(notification, &email)?;
-            }
-        }
-        NotificationMode::NotificationSystem => {
-            send_notification(notification)?;
-        }
-    }
+    send_notification(notification)?;
 
     Ok(())
 }
@@ -210,14 +340,16 @@ pub fn send_verify_status(
     job: VerificationJobConfig,
     result: &Result<Vec<String>, Error>,
 ) -> Result<(), Error> {
-    let metadata = HashMap::from([
-        ("job-id".into(), job.id.clone()),
-        ("datastore".into(), job.store.clone()),
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "verify".into()),
-    ]);
+    // Failed snapshots are reported via `Ok`, but still count as an error for the notify setting.
+    let is_ok = matches!(result, Ok(errors) if errors.is_empty());
 
-    let notification = match result {
+    let Some(recipient) =
+        datastore_notification_recipient(&job.store, |n| n.verify, Notify::Always, is_ok)
+    else {
+        return Ok(());
+    };
+
+    let builder = match result {
         Err(_) => {
             // aborted job - do not send any notification
             return Ok(());
@@ -228,12 +360,8 @@ pub fn send_verify_status(
                 datastore: job.store.clone(),
                 job_id: job.id.clone(),
             };
-            Notification::from_template(
-                Severity::Info,
-                "verify-ok",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("verify-ok", serde_json::to_value(template_data)?)
+                .severity(Severity::Info)
         }
         Ok(errors) => {
             let template_data = VerifyErrTemplateData {
@@ -242,32 +370,20 @@ pub fn send_verify_status(
                 job_id: job.id.clone(),
                 failed_snapshot_list: errors.clone(),
             };
-            Notification::from_template(
-                Severity::Error,
-                "verify-err",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("verify-err", serde_json::to_value(template_data)?)
+                .severity(Severity::Error)
         }
     };
 
-    let (email, notify, mode) = lookup_datastore_notify_settings(&job.store);
-    match mode {
-        NotificationMode::LegacySendmail => {
-            let notify = notify.verify.unwrap_or(Notify::Always);
+    let notification = builder
+        .field("type", "verify")
+        .field("job-id", job.id)
+        .field("datastore", job.store)
+        .field("hostname", proxmox_sys::nodename())
+        .recipient(recipient)
+        .build()?;
 
-            if notify == Notify::Never || (result.is_ok() && notify == Notify::Error) {
-                return Ok(());
-            }
-
-            if let Some(email) = email {
-                send_sendmail_legacy_notification(notification, &email)?;
-            }
-        }
-        NotificationMode::NotificationSystem => {
-            send_notification(notification)?;
-        }
-    }
+    send_notification(notification)?;
 
     Ok(())
 }
@@ -277,14 +393,13 @@ pub fn send_prune_status(
     jobname: &str,
     result: &Result<(), Error>,
 ) -> Result<(), Error> {
-    let metadata = HashMap::from([
-        ("job-id".into(), jobname.to_string()),
-        ("datastore".into(), store.into()),
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "prune".into()),
-    ]);
+    let Some(recipient) =
+        datastore_notification_recipient(store, |n| n.prune, Notify::Error, result.is_ok())
+    else {
+        return Ok(());
+    };
 
-    let notification = match result {
+    let builder = match result {
         Ok(()) => {
             let template_data = PruneOkTemplateData {
                 common: CommonData::new(),
@@ -292,12 +407,8 @@ pub fn send_prune_status(
                 job_id: jobname.to_string(),
             };
 
-            Notification::from_template(
-                Severity::Info,
-                "prune-ok",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("prune-ok", serde_json::to_value(template_data)?)
+                .severity(Severity::Info)
         }
         Err(err) => {
             let template_data = PruneErrTemplateData {
@@ -307,45 +418,32 @@ pub fn send_prune_status(
                 error: format!("{err:#}"),
             };
 
-            Notification::from_template(
-                Severity::Error,
-                "prune-err",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("prune-err", serde_json::to_value(template_data)?)
+                .severity(Severity::Error)
         }
     };
 
-    let (email, notify, mode) = lookup_datastore_notify_settings(store);
-    match mode {
-        NotificationMode::LegacySendmail => {
-            let notify = notify.prune.unwrap_or(Notify::Error);
+    let notification = builder
+        .field("type", "prune")
+        .field("job-id", jobname)
+        .field("datastore", store)
+        .field("hostname", proxmox_sys::nodename())
+        .recipient(recipient)
+        .build()?;
 
-            if notify == Notify::Never || (result.is_ok() && notify == Notify::Error) {
-                return Ok(());
-            }
-
-            if let Some(email) = email {
-                send_sendmail_legacy_notification(notification, &email)?;
-            }
-        }
-        NotificationMode::NotificationSystem => {
-            send_notification(notification)?;
-        }
-    }
+    send_notification(notification)?;
 
     Ok(())
 }
 
 pub fn send_sync_status(job: &SyncJobConfig, result: &Result<(), Error>) -> Result<(), Error> {
-    let metadata = HashMap::from([
-        ("job-id".into(), job.id.clone()),
-        ("datastore".into(), job.store.clone()),
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "sync".into()),
-    ]);
+    let Some(recipient) =
+        datastore_notification_recipient(&job.store, |n| n.sync, Notify::Always, result.is_ok())
+    else {
+        return Ok(());
+    };
 
-    let notification = match result {
+    let builder = match result {
         Ok(()) => {
             let template_data = SyncOkTemplateData {
                 common: CommonData::new(),
@@ -354,12 +452,8 @@ pub fn send_sync_status(job: &SyncJobConfig, result: &Result<(), Error>) -> Resu
                 remote: job.remote.clone(),
                 remote_datastore: job.remote_store.clone(),
             };
-            Notification::from_template(
-                Severity::Info,
-                "sync-ok",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("sync-ok", serde_json::to_value(template_data)?)
+                .severity(Severity::Info)
         }
         Err(err) => {
             let template_data = SyncErrTemplateData {
@@ -370,32 +464,20 @@ pub fn send_sync_status(job: &SyncJobConfig, result: &Result<(), Error>) -> Resu
                 remote_datastore: job.remote_store.clone(),
                 error: format!("{err:#}"),
             };
-            Notification::from_template(
-                Severity::Error,
-                "sync-err",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("sync-err", serde_json::to_value(template_data)?)
+                .severity(Severity::Error)
         }
     };
 
-    let (email, notify, mode) = lookup_datastore_notify_settings(&job.store);
-    match mode {
-        NotificationMode::LegacySendmail => {
-            let notify = notify.sync.unwrap_or(Notify::Always);
+    let notification = builder
+        .field("type", "sync")
+        .field("job-id", &job.id)
+        .field("datastore", &job.store)
+        .field("hostname", proxmox_sys::nodename())
+        .recipient(recipient)
+        .build()?;
 
-            if notify == Notify::Never || (result.is_ok() && notify == Notify::Error) {
-                return Ok(());
-            }
-
-            if let Some(email) = email {
-                send_sendmail_legacy_notification(notification, &email)?;
-            }
-        }
-        NotificationMode::NotificationSystem => {
-            send_notification(notification)?;
-        }
-    }
+    send_notification(notification)?;
 
     Ok(())
 }
@@ -406,20 +488,13 @@ pub fn send_tape_backup_status(
     result: &Result<(), Error>,
     summary: TapeBackupJobSummary,
 ) -> Result<(), Error> {
-    let mut metadata = HashMap::from([
-        ("datastore".into(), job.store.clone()),
-        ("media-pool".into(), job.pool.clone()),
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "tape-backup".into()),
-    ]);
-
-    if let Some(id) = id {
-        metadata.insert("job-id".into(), id.into());
-    }
+    let Some(recipient) = tape_notification_recipient(&TapeNotificationMode::from(job)) else {
+        return Ok(());
+    };
 
     let duration = summary.duration.as_secs();
 
-    let notification = match result {
+    let mut builder = match result {
         Ok(()) => {
             let template_data = TapeBackupOkTemplateData {
                 common: CommonData::new(),
@@ -432,12 +507,8 @@ pub fn send_tape_backup_status(
                 snapshot_list: summary.snapshot_list,
             };
 
-            Notification::from_template(
-                Severity::Info,
-                "tape-backup-ok",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("tape-backup-ok", serde_json::to_value(template_data)?)
+                .severity(Severity::Info)
         }
         Err(err) => {
             let template_data = TapeBackupErrTemplateData {
@@ -452,29 +523,24 @@ pub fn send_tape_backup_status(
                 error: format!("{err:#}"),
             };
 
-            Notification::from_template(
-                Severity::Error,
-                "tape-backup-err",
-                serde_json::to_value(template_data)?,
-                metadata,
-            )
+            Notification::template_builder("tape-backup-err", serde_json::to_value(template_data)?)
+                .severity(Severity::Error)
         }
     };
 
-    let mode = TapeNotificationMode::from(job);
-
-    match &mode {
-        TapeNotificationMode::LegacySendmail { notify_user } => {
-            let email = lookup_user_email(notify_user);
-
-            if let Some(email) = email {
-                send_sendmail_legacy_notification(notification, &email)?;
-            }
-        }
-        TapeNotificationMode::NotificationSystem => {
-            send_notification(notification)?;
-        }
+    if let Some(id) = id {
+        builder = builder.field("job-id", id);
     }
+
+    let notification = builder
+        .field("type", "tape-backup")
+        .field("datastore", &job.store)
+        .field("media-pool", &job.pool)
+        .field("hostname", proxmox_sys::nodename())
+        .recipient(recipient)
+        .build()?;
+
+    send_notification(notification)?;
 
     Ok(())
 }
@@ -487,10 +553,9 @@ pub fn send_load_media_notification(
     label_text: &str,
     reason: Option<String>,
 ) -> Result<(), Error> {
-    let metadata = HashMap::from([
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "tape-load".into()),
-    ]);
+    let Some(recipient) = tape_notification_recipient(mode) else {
+        return Ok(());
+    };
 
     let device_type = if changer { "changer" } else { "drive" };
 
@@ -503,45 +568,28 @@ pub fn send_load_media_notification(
         tape_label: label_text.into(),
     };
 
-    let notification = Notification::from_template(
-        Severity::Notice,
-        "tape-load",
-        serde_json::to_value(template_data)?,
-        metadata,
-    );
+    let notification =
+        Notification::template_builder("tape-load", serde_json::to_value(template_data)?)
+            .severity(Severity::Notice)
+            .field("type", "tape-load")
+            .field("hostname", proxmox_sys::nodename())
+            .recipient(recipient)
+            .build()?;
 
-    match mode {
-        TapeNotificationMode::LegacySendmail { notify_user } => {
-            let email = lookup_user_email(notify_user);
-
-            if let Some(email) = email {
-                send_sendmail_legacy_notification(notification, &email)?;
-            }
-        }
-        TapeNotificationMode::NotificationSystem => {
-            send_notification(notification)?;
-        }
-    }
+    send_notification(notification)?;
 
     Ok(())
 }
 
 pub fn send_updates_available(updates: &[&APTUpdateInfo]) -> Result<(), Error> {
-    let hostname = proxmox_sys::nodename().to_string();
-
-    let metadata = HashMap::from([
-        ("hostname".into(), hostname),
-        ("type".into(), "package-updates".into()),
-    ]);
-
     let template_data = PackageUpdatesTemplateData::new(updates);
 
-    let notification = Notification::from_template(
-        Severity::Info,
-        "package-updates",
-        serde_json::to_value(template_data)?,
-        metadata,
-    );
+    let notification =
+        Notification::template_builder("package-updates", serde_json::to_value(template_data)?)
+            .severity(Severity::Info)
+            .field("type", "package-updates")
+            .field("hostname", proxmox_sys::nodename())
+            .build()?;
 
     send_notification(notification)?;
     Ok(())
@@ -554,22 +602,17 @@ pub fn send_certificate_renewal_mail(result: &Result<(), Error>) -> Result<(), E
         _ => return Ok(()),
     };
 
-    let metadata = HashMap::from([
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "acme".into()),
-    ]);
-
     let template_data = AcmeErrTemplateData {
         common: CommonData::new(),
         error,
     };
 
-    let notification = Notification::from_template(
-        Severity::Error,
-        "acme-err",
-        serde_json::to_value(template_data)?,
-        metadata,
-    );
+    let notification =
+        Notification::template_builder("acme-err", serde_json::to_value(template_data)?)
+            .severity(Severity::Error)
+            .field("type", "acme")
+            .field("hostname", proxmox_sys::nodename())
+            .build()?;
 
     send_notification(notification)?;
     Ok(())
@@ -582,12 +625,6 @@ pub fn send_datastore_threshold_exceeded(
     limit: u64,
     value: u64,
 ) -> Result<(), Error> {
-    let metadata = HashMap::from([
-        ("datastore".into(), datastore.into()),
-        ("hostname".into(), proxmox_sys::nodename().into()),
-        ("type".into(), "thresholds".into()),
-    ]);
-
     let is_traffic = threshold == "uploaded" || threshold == "downloaded";
     let template_data = DatastoreThresholdExceededTemplateData::new(
         datastore.to_string(),
@@ -597,12 +634,13 @@ pub fn send_datastore_threshold_exceeded(
         is_traffic,
     );
 
-    let notification = Notification::from_template(
-        Severity::Warning,
-        "thresholds-exceeded",
-        serde_json::to_value(template_data)?,
-        metadata,
-    );
+    let notification =
+        Notification::template_builder("thresholds-exceeded", serde_json::to_value(template_data)?)
+            .severity(Severity::Warning)
+            .field("type", "thresholds")
+            .field("datastore", datastore)
+            .field("hostname", proxmox_sys::nodename())
+            .build()?;
 
     send_notification(notification)?;
     Ok(())
@@ -617,6 +655,55 @@ pub fn lookup_user_email(userid: &Userid) -> Option<String> {
     }
 
     None
+}
+
+/// Determine the recipient for a datastore-related notification.
+///
+/// Returns `None` if no notification should be sent, either because the legacy notify
+/// settings of the datastore suppress it or because the notify user has no email address.
+fn datastore_notification_recipient(
+    store: &str,
+    notify_setting: fn(&DatastoreNotify) -> Option<Notify>,
+    default: Notify,
+    is_ok: bool,
+) -> Option<Recipient> {
+    let (email, notify, mode) = lookup_datastore_notify_settings(store);
+
+    match mode {
+        NotificationMode::LegacySendmail => {
+            let notify = notify_setting(&notify).unwrap_or(default);
+
+            if notify == Notify::Never || (is_ok && notify == Notify::Error) {
+                return None;
+            }
+
+            email.map(|email| {
+                Recipient::Email(EmailRecipient {
+                    mailto: vec![email],
+                    ..Default::default()
+                })
+            })
+        }
+        NotificationMode::NotificationSystem => Some(Recipient::Matcher),
+    }
+}
+
+/// Determine the recipient for a tape-related notification.
+///
+/// Returns `None` if no notification should be sent because the notify user has no email
+/// address.
+fn tape_notification_recipient(mode: &TapeNotificationMode) -> Option<Recipient> {
+    match mode {
+        TapeNotificationMode::LegacySendmail { notify_user } => {
+            lookup_user_email(notify_user).map(|email| {
+                Recipient::Email(EmailRecipient {
+                    mailto: vec![email],
+                    ..Default::default()
+                })
+            })
+        }
+        TapeNotificationMode::NotificationSystem => Some(Recipient::Matcher),
+    }
 }
 
 /// Lookup Datastore notify settings
@@ -657,4 +744,173 @@ pub fn lookup_datastore_notify_settings(
     }
 
     (email, notify, notification_mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("target"));
+            path.push("testout");
+            path.push("server_notifications");
+            path.push(format!("{name}-{}", std::process::id()));
+
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ensure_notification_dirs_creates_and_fixes_queue_dir() {
+        let root = TestDir::new("ensure_creates_and_fixes");
+        let base = root.path().join("notifications");
+        let queue = base.join(QUEUE_DIR_NAME);
+        let uid = Uid::effective();
+        let gid = Gid::effective();
+
+        ensure_notification_dirs(&base, uid, uid, gid).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&queue).unwrap().mode() & 0o7777,
+            0o3770
+        );
+
+        // Relax mode on an existing queue directory and verify it gets restored.
+        nix::sys::stat::fchmodat(
+            None,
+            &queue,
+            Mode::from_bits_truncate(0o700),
+            nix::sys::stat::FchmodatFlags::FollowSymlink,
+        )
+        .unwrap();
+        ensure_notification_dirs(&base, uid, uid, gid).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&queue).unwrap().mode() & 0o7777,
+            0o3770
+        );
+    }
+
+    #[test]
+    fn ensure_notification_dirs_rejects_symlinks() {
+        let root = TestDir::new("ensure_rejects_symlinks");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        nix::sys::stat::fchmodat(
+            None,
+            &outside,
+            Mode::from_bits_truncate(0o700),
+            nix::sys::stat::FchmodatFlags::FollowSymlink,
+        )
+        .unwrap();
+
+        let uid = Uid::effective();
+        let gid = Gid::effective();
+
+        // Symlink at the notification base directory must not be traversed.
+        let base_link = root.path().join("notifications");
+        symlink(&outside, &base_link).unwrap();
+        assert!(ensure_notification_dirs(&base_link, uid, uid, gid).is_err());
+        assert!(!outside.join(QUEUE_DIR_NAME).exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&outside).unwrap().mode() & 0o7777,
+            0o700
+        );
+        std::fs::remove_file(&base_link).unwrap();
+
+        // Symlink at the queue subdirectory must not be followed or modified.
+        std::fs::create_dir(&base_link).unwrap();
+        symlink(&outside, base_link.join(QUEUE_DIR_NAME)).unwrap();
+        assert!(ensure_notification_dirs(&base_link, uid, uid, gid).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&outside).unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn migrate_leftover_notifications_moves_only_new_uuid_json_files() {
+        let root = TestDir::new("migrate_normal");
+        let base = root.path().join("notifications");
+        let queue = base.join(QUEUE_DIR_NAME);
+        let uid = Uid::effective();
+        let gid = Gid::effective();
+        ensure_notification_dirs(&base, uid, uid, gid).unwrap();
+
+        let id1 = Uuid::generate();
+        let id2 = Uuid::generate();
+        std::fs::write(base.join(format!("{id1}.json")), b"old-spool-1").unwrap();
+        std::fs::write(base.join(format!("{id2}.json")), b"spoofed").unwrap();
+        std::fs::write(base.join(format!("{id1}.json.tmp_123456")), b"partial").unwrap();
+        std::fs::write(base.join("not-a-uuid.json"), b"ignored").unwrap();
+
+        // Pre-existing queued entry for id2 must not be overwritten.
+        let existing_dst = queue.join(format!("notification-{id2}"));
+        std::fs::write(&existing_dst, b"root-queued").unwrap();
+
+        migrate_leftover_notifications_in(&base, uid).unwrap();
+
+        assert!(!base.join(format!("{id1}.json")).exists());
+        assert_eq!(
+            std::fs::read(queue.join(format!("notification-{id1}"))).unwrap(),
+            b"old-spool-1"
+        );
+        assert_eq!(std::fs::read(&existing_dst).unwrap(), b"root-queued");
+        assert!(base.join(format!("{id2}.json")).exists());
+        assert!(base.join(format!("{id1}.json.tmp_123456")).exists());
+        assert!(base.join("not-a-uuid.json").exists());
+    }
+
+    #[test]
+    fn migrate_leftover_notifications_rejects_symlinks_and_wrong_owner() {
+        let root = TestDir::new("migrate_rejects_unsafe");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let uid = Uid::effective();
+        let id = Uuid::generate();
+
+        // Symlinked queue subdirectory must not be followed.
+        let base = root.path().join("notifications");
+        std::fs::create_dir(&base).unwrap();
+        symlink(&outside, base.join(QUEUE_DIR_NAME)).unwrap();
+        std::fs::write(base.join(format!("{id}.json")), b"payload").unwrap();
+        assert!(migrate_leftover_notifications_in(&base, uid).is_err());
+        assert!(!outside.join(format!("notification-{id}")).exists());
+        assert!(base.join(format!("{id}.json")).exists());
+
+        // Symlinked base directory must not be followed.
+        let base_link = root.path().join("notifications-link");
+        symlink(&base, &base_link).unwrap();
+        assert!(migrate_leftover_notifications_in(&base_link, uid).is_err());
+
+        // Real queue directory owned by an unexpected UID must be refused.
+        std::fs::remove_file(base.join(QUEUE_DIR_NAME)).unwrap();
+        std::fs::create_dir(base.join(QUEUE_DIR_NAME)).unwrap();
+        let wrong_uid = Uid::from_raw(uid.as_raw().wrapping_add(1));
+        assert!(migrate_leftover_notifications_in(&base, wrong_uid).is_err());
+        assert!(
+            !base
+                .join(QUEUE_DIR_NAME)
+                .join(format!("notification-{id}"))
+                .exists()
+        );
+    }
 }

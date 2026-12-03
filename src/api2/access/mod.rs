@@ -35,7 +35,21 @@ pub mod role;
 pub mod tfa;
 pub mod user;
 
-/// Perform first-factor (password) authentication only. Ignore password for the root user.
+pub(crate) fn check_root_target(rpcenv: &dyn RpcEnvironment, userid: &Userid) -> Result<(), Error> {
+    if userid == Userid::root_userid() {
+        let authid: Authid = rpcenv
+            .get_auth_id()
+            .ok_or_else(|| format_err!("no authid available"))?
+            .parse()?;
+        if authid != *Authid::root_auth_id() {
+            http_bail!(FORBIDDEN, "only 'root@pam' can modify 'root@pam'");
+        }
+    }
+    Ok(())
+}
+
+/// Perform first-factor (password) authentication only. Reject API tokens, restrict modifications
+/// of `root@pam` to `root@pam`, and skip password confirmation for `root@pam`.
 /// Otherwise check the current user's password.
 ///
 /// This means that user admins need to type in their own password while editing a user, and
@@ -47,9 +61,18 @@ async fn user_update_auth<S: AsRef<str>>(
     password: Option<S>,
     must_exist: bool,
 ) -> Result<(), Error> {
-    let authid: Authid = rpcenv.get_auth_id().unwrap().parse()?;
+    let authid: Authid = rpcenv
+        .get_auth_id()
+        .ok_or_else(|| format_err!("no authid available"))?
+        .parse()?;
 
-    if authid.user() != Userid::root_userid() {
+    if authid.is_token() {
+        http_bail!(FORBIDDEN, "API tokens cannot access this API endpoint");
+    }
+
+    check_root_target(rpcenv, userid)?;
+
+    if authid != *Authid::root_auth_id() {
         let client_ip = rpcenv.get_client_ip().map(|sa| sa.ip());
         let password = password.ok_or_else(|| http_err!(UNAUTHORIZED, "missing password"))?;
         #[allow(clippy::let_unit_value)]
@@ -207,7 +230,7 @@ pub fn list_permissions(
         path: &str,
     ) -> HashSet<String> {
         for (sub_path, child_node) in node.children {
-            let sub_path = format!("{}/{}", path, &sub_path);
+            let sub_path = format!("{}/{}", path, sub_path);
             paths = populate_acl_paths(paths, child_node, &sub_path);
             paths.insert(sub_path);
         }
@@ -352,3 +375,29 @@ fn handle_ticket_toggle(
 pub const ROUTER: Router = Router::new()
     .get(&list_subdirs_api_method!(SUBDIRS))
     .subdirs(SUBDIRS);
+
+#[cfg(test)]
+mod test {
+    use pbs_api_types::Userid;
+    use proxmox_router::RpcEnvironment;
+    use proxmox_router::cli::CliEnvironment;
+
+    use super::check_root_target;
+
+    fn env_with_auth(auth_id: &str) -> CliEnvironment {
+        let mut env = CliEnvironment::new();
+        env.set_auth_id(Some(auth_id.to_string()));
+        env
+    }
+
+    #[test]
+    fn root_target_requires_root_user() {
+        let root: Userid = "root@pam".parse().unwrap();
+        let alice: Userid = "alice@pbs".parse().unwrap();
+
+        assert!(check_root_target(&env_with_auth("root@pam"), &root).is_ok());
+        assert!(check_root_target(&env_with_auth("admin@pbs"), &root).is_err());
+        assert!(check_root_target(&env_with_auth("root@pam!tok"), &root).is_err());
+        assert!(check_root_target(&env_with_auth("admin@pbs"), &alice).is_ok());
+    }
+}
