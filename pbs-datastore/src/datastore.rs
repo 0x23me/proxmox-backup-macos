@@ -32,9 +32,9 @@ use proxmox_worker_task::WorkerTaskContext;
 
 use pbs_api_types::{
     ArchiveType, Authid, BackupGroupDeleteStats, BackupNamespace, BackupType, ChunkOrder,
-    DataStoreConfig, DatastoreBackendConfig, DatastoreBackendType, GarbageCollectionCacheStats,
-    GarbageCollectionStatus, MAX_NAMESPACE_DEPTH, MaintenanceMode, MaintenanceType, Operation,
-    S3Statistics, UPID,
+    DEFAULT_SNAPSHOT_TIME_SKEW_SECS, DataStoreConfig, DatastoreBackendConfig, DatastoreBackendType,
+    GarbageCollectionCacheStats, GarbageCollectionStatus, MAX_NAMESPACE_DEPTH, MaintenanceMode,
+    MaintenanceType, Operation, S3Statistics, UPID,
 };
 use pbs_config::s3::S3_CFG_TYPE_ID;
 use pbs_config::{BackupLockGuard, ConfigVersionCache};
@@ -212,6 +212,7 @@ pub struct DataStoreImpl {
     config_generation: Option<usize>,
     request_counters: Option<Arc<SharedRequestCounters>>,
     thresholds_exceeded_callback: Option<ThresholdsExceededCallback>,
+    max_snapshot_time_skew: i64,
 }
 
 impl DataStoreImpl {
@@ -230,6 +231,7 @@ impl DataStoreImpl {
             config_generation: None,
             request_counters: None,
             thresholds_exceeded_callback: None,
+            max_snapshot_time_skew: i64::try_from(DEFAULT_SNAPSHOT_TIME_SKEW_SECS).unwrap(),
         })
     }
 }
@@ -792,6 +794,13 @@ impl DataStore {
             tuning.default_verification_readers,
         );
 
+        let max_snapshot_time_skew = if let Some(ts) = &config.max_snapshot_time_skew {
+            let ts: TimeSpan = ts.parse()?;
+            i64::try_from(ts.as_secs())?
+        } else {
+            i64::try_from(DEFAULT_SNAPSHOT_TIME_SKEW_SECS)?
+        };
+
         Ok(DataStoreImpl {
             chunk_store,
             gc_mutex: Mutex::new(None),
@@ -804,6 +813,7 @@ impl DataStore {
             config_generation: generation,
             request_counters,
             thresholds_exceeded_callback,
+            max_snapshot_time_skew,
         })
     }
 
@@ -1864,20 +1874,29 @@ impl DataStore {
         ns: &BackupNamespace,
         backup_dir: &pbs_api_types::BackupDir,
     ) -> Result<(PathBuf, bool, BackupLockGuard), Error> {
+        if backup_dir.time
+            > proxmox_time::epoch_i64().saturating_add(self.inner.max_snapshot_time_skew)
+        {
+            bail!(
+                "backup timestamp in the future, exceeding {} seconds time skew",
+                self.inner.max_snapshot_time_skew
+            );
+        }
+
         let backup_dir = self.backup_dir(ns.clone(), backup_dir.clone())?;
         let relative_path = backup_dir.relative_path();
 
         match std::fs::create_dir(backup_dir.full_path()) {
             Ok(_) => {
                 let guard = backup_dir.lock().with_context(|| {
-                    format!("while creating new locked snapshot '{backup_dir:?}'")
+                    format!("while creating new locked snapshot {relative_path:?}")
                 })?;
                 Ok((relative_path, true, guard))
             }
             Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let guard = backup_dir
                     .lock()
-                    .with_context(|| format!("while creating locked snapshot '{backup_dir:?}'"))?;
+                    .with_context(|| format!("while creating locked snapshot {relative_path:?}"))?;
                 Ok((relative_path, false, guard))
             }
             Err(e) => Err(e.into()),
@@ -2469,6 +2488,15 @@ impl DataStore {
         )
         .context("marking used chunks failed")?;
 
+        let phase2_start_time = proxmox_time::epoch_i64();
+        if phase2_start_time < phase1_start_time {
+            bail!(
+                "Unexpected system time drift detected, current time {} before start of phase 1 {}",
+                proxmox_time::epoch_to_rfc3339_utc(phase2_start_time)?,
+                proxmox_time::epoch_to_rfc3339_utc(phase1_start_time)?,
+            );
+        }
+
         info!("Start GC phase2 (sweep unused chunks)");
 
         if let Some(ref s3_client) = s3_client {
@@ -2838,7 +2866,10 @@ impl DataStore {
         }
 
         let _guard = backup_dir.lock().with_context(|| {
-            format!("while updating the protection status of snapshot '{backup_dir:?}'")
+            format!(
+                "while updating the protection status of snapshot {:?}",
+                backup_dir.relative_path()
+            )
         })?;
 
         let protected_path = backup_dir.protected_file();

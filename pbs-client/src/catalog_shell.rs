@@ -364,6 +364,7 @@ impl Shell {
             if let EntryKind::Directory = root_entry.kind() {
                 let entry_attr = DirEntryAttribute::Directory {
                     start: root_entry.entry_range_info().entry_range.start,
+                    reader_bounds: 0..0, // empty because start does not point into a catalog file
                 };
                 position.push(PathStackEntry {
                     catalog: catalog::DirEntry {
@@ -488,7 +489,7 @@ impl Shell {
         accessor: &Accessor,
         follow_symlinks: &mut Option<usize>,
     ) -> Result<(), Error> {
-        if let Some(ref mut symlink_count) = follow_symlinks {
+        if let Some(symlink_count) = follow_symlinks {
             *symlink_count += 1;
             if *symlink_count > MAX_SYMLINK_COUNT {
                 bail!("too many levels of symbolic links");

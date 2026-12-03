@@ -1,3 +1,243 @@
+rust-proxmox-backup (4.2.15-1) trixie; urgency=medium
+
+  * access log:
+    - match partial user and API token IDs case-insensitively in the user
+      filter (exact match still compares the full ID).
+    - add clear buttons to the method and status filters, and make the full
+      cell clickable for short values (such as '-') in the statistics.
+    - report a gap when a compressed log file is too large to inspect,
+      instead of skipping it and showing the log as complete.
+
+  * updates: pending changelogs:
+    - show that no changelog is available for packages from repositories
+      without a changelog URL (such as most third-party repos), instead of
+      reporting them as missing or failed in the daily prefetch. This also
+      avoids falling back to slow per-package lookups that could hit the
+      request timeout when many updates are pending.
+    - keep cached changelogs when looking up changelog URLs fails (for
+      example on timeout), and show APT's error message for general failures
+      like a broken sources list.
+
+  * update history:
+    - distinguish running transactions from interrupted ones instead of
+      leaving both open, and poll every five seconds while a transaction
+      runs so completion appears automatically.
+    - return a server error instead of a client error when reading APT logs
+      fails, and limit concurrent log reads to four to cap memory use (up to
+      128 MiB per request).
+
+  * ui:
+    - add buttons to copy pending updates and a transaction's package
+      changes as plain text, for example for support requests.
+    - package changelog: grey out From/To versions that cannot form a valid
+      range, instead of showing an empty range.
+
+  * notifications:
+    - refuse symlinks when setting up the queue directory or migrating old
+      spool files, and verify that the queue belongs to root. This prevents
+      the backup user from redirecting permission changes or file moves.
+      Also avoid overwriting existing queued notifications during spool
+      migration.
+    - api: return HTTP 404 when testing an unknown target or matcher name,
+      and HTTP 500 on delivery failures, instead of HTTP 400.
+
+  * api: access:
+    - refuse deleting 'root@pam', which previously wiped its TFA settings and
+      API tokens and recreated an enabled account without TFA on the next
+      config load.
+    - restrict modifying 'root@pam', its API tokens, and its TFA entries to
+      'root@pam' itself (excluding API tokens).
+    - reject API tokens from modifying TFA settings, and only skip password
+      confirmation for 'root@pam' itself rather than its tokens.
+
+  * client: fail the backup with an error if creating a pxar archive panics,
+    instead of waiting forever.
+
+  * pxar mount: only print the libfuse trace of every request with the
+    --verbose option.
+
+  * docs:
+    - notifications: expand the queue documentation with details on polling,
+      retries, where to find logs, queue file names and '.broken' files.
+    - installer: update the management VLAN interface name to
+      '<interface>.<tag>', falling back to 'vlan<tag>' when longer than 15
+      characters.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 01 Dec 2026 03:16:47 +0100
+
+rust-proxmox-backup (4.2.14-1) trixie; urgency=medium
+
+  * notifications: send all notifications through the notification queue,
+    which the proxmox-backup service processes. Privileged processes no longer
+    block on slow notification targets, and a notification that was being sent
+    when the service stopped is sent again after the restart, instead of being
+    lost. Delivery errors are logged to the journal of the proxmox-backup
+    service instead of the task log of the job; test notifications from the
+    GUI are still sent directly, so their result can be shown.
+
+  * notifications: also send the mail of verification jobs in legacy-sendmail
+    mode with 'notify=error' if only some snapshots failed to verify.
+
+  * notifications: in legacy-sendmail mode, also read the notification
+    configuration, so a broken configuration now also fails the delivery of
+    these mails.
+
+ -- Proxmox Support Team <support@proxmox.com>  Wed, 18 Nov 2026 21:42:37 +0100
+
+rust-proxmox-backup (4.2.12-1) trixie; urgency=medium
+
+  * api: network: reject interface comments with Mako template tags that
+    start a Python block. If python3-mako is installed, ifupdown2 evaluates
+    them, which would allow executing arbitrary code. Also write carriage
+    returns in interface comments as separate comment lines.
+
+  * client: backup writer: hand encoded chunks over for upload without
+    copying them, saving an allocation and copy of up to 4 MiB per chunk for
+    every VM backup to a Proxmox Backup Server.
+
+  * daemons: on stop, stop accepting connections, let open requests finish
+    and wait for running tasks, up to the systemd stop timeout, instead of
+    exiting at once. Also fix reloads that could hang or get lost, for
+    example when requested right after the start.
+
+  * api: tokens: regenerating the secret of another user's API token now also
+    requires 'Permissions.Modify' on '/access/acl', the privilege needed for
+    modifying any ACL. Before, 'Permissions.Modify' on '/access/users' was
+    enough, which could hand out a token with more privileges than the caller
+    had.
+
+ -- Proxmox Support Team <support@proxmox.com>  Sat, 14 Nov 2026 21:01:26 +0100
+
+rust-proxmox-backup (4.2.11-1) trixie; urgency=medium
+
+  * fix #6990: sync: drop the verify state of snapshots on push and on pull
+    jobs without decryption, so that the target copy gets verified on its own
+    storage instead of inheriting the state of the source. A state the target
+    obtained itself is kept, unless archives had to be re-synced, and an
+    unchanged source still takes the fast path on repeated syncs.
+
+  * sync: pull: run file renames and the cleanup of unreferenced files on the
+    blocking thread pool, so that they do not stall other tasks.
+
+  * partially fix #6933: allow setting the ZFS recordsize when creating a ZFS
+    datastore in the web interface and with proxmox-backup-manager.
+
+  * fix #7933: ui: datastore summary: show the S3 endpoint and bucket of
+    datastores with an S3 backend. Also parse the backend configuration with
+    its default key, so that the shorthand 's3,client=...' notation no longer
+    leaves the endpoint empty and hides the S3 refresh button.
+
+  * fix #7964: tape: make the barcode-label task abortable. The abort request
+    is checked before each tape gets loaded and before its label gets written,
+    a running load or write still completes.
+
+  * fix #8186: pxar: fix an off-by-one error in the dynamic entry range check
+    with change-detection-mode metadata, which could re-encode files that were
+    unchanged and could have been reused.
+
+  * verify: wait for the decoder pool to complete before fetching the error
+    state, fixing a race with still ongoing chunk verification that could
+    record a wrong verification state for a snapshot.
+
+  * pbs-key-config: distinguish plain and password protected keys when
+    checking the key data length, and report an unexpected length of password
+    protected key data with a clear error instead of hinting at a wrong
+    password.
+
+  * ui: add buttons to open the prune simulator and the LTO barcode generator
+    from the prune job view and the tape media inventory.
+
+  * ui: avoid double HTML encoding of the username in the settings window and
+    of the ZFS warnings, which broke the link embedded in the warning.
+
+  * docs: installer: note the reserved pinned interface names, the name of the
+    primary interface of a bond and that replaced interfaces need to be
+    pinned again.
+
+  * fix #6738: rest-server: log clients that close the connection before the
+    TLS handshake check completes at debug level only, as health checks and
+    port scanners flooded the log with errors. Also do not drop clients that
+    send the first bytes of their request in more than one chunk.
+
+  * s3-client: fix the sorting of canonical headers and query parameters for
+    the AWS signature v4, which could result in rejected requests due to
+    signature mismatches.
+
+  * s3-client: re-sign requests on every retry with the current time, so that
+    retries after a long back-off do not fail with RequestTimeTooSkewed.
+
+  * fix #7814: notify: smtp: normalize the line endings of forwarded mails to
+    CRLF, as strict SMTP relays reject the LF line endings that postfix hands
+    over for locally delivered mail.
+
+  * fix #8127: notify: fix the description of the match-calendar option of
+    notification matchers.
+
+  * sys: also sync the parent directory when replacing a file with fsync
+    requested, so that the new manifest or configuration file cannot be
+    reverted by a power loss right after the write returned.
+
+ -- Proxmox Support Team <support@proxmox.com>  Wed, 11 Nov 2026 23:49:35 +0100
+
+rust-proxmox-backup (4.2.10-1) trixie; urgency=medium
+
+  * ui: datastore.cfg: fix default value of max-snapshot-time-skew
+
+  * notification: update proxmox-notify, enable new matcher UI and update the
+    documentation to match. matcher rules can now be arbitrarily nested in a
+    rule tree, existing rules are converted.
+
+  * catalog: various cleanups and additional checks:
+    - handle malformed variable length i64
+    - harden handling of sub-directory offsets
+    - limit requested allocation size when reading dirinfo block
+
+  * update proxmox-io to 1.3, improving unsafe code and allocation error
+    handling
+
+  * tree-wide: various clippy fixes and code cleanup
+
+  * cargo: remove unused dependencies
+
+  * api: gc status: pass schedule instead of UPID to schedule helper
+
+  * pbs-key-config: return error instead of panicing on short decrypted keys
+
+  * docs: update sync job permission descriptions to align with recent changes
+
+ -- Proxmox Support Team <support@proxmox.com>  Thu, 05 Nov 2026 11:44:00 +0100
+
+rust-proxmox-backup (4.2.9-1) trixie; urgency=medium
+
+  * docs: installer: document the advanced network options
+
+  * snapshot locking: improve error contexts, prefer short human readable
+    format instead of struct-debug printing
+
+  * datastore: prefer standard library over custom unsafe code
+
+  * datastore: rephrase error messages for failed chunk insert, to direct
+    users at running verification if required
+
+  * fix #7746: cli: manager: show installed instead of candidate version
+
+  * GC: fail on abnormal system time drifted between phase 1 and 2, to avoid
+    dataloss in case of manual or automatic system clock adjustments during GC
+    runtime
+
+  * backup API: reject snapshots created using future timestamps outside of
+    configured "time skew" acceptance window
+
+  * prune: ignore snapshots with backup timestamp in the future
+
+  * api: sync jobs: extend privilege checks when modifying sync job to cover
+    pre-update configuration
+
+  * auth: ldap/ad: reject empty passwords, which might be interpreted as
+    unauthenticated binds if the backend server allows them
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 03 Nov 2026 11:10:56 +0100
+
 rust-proxmox-backup (4.2.8-1) trixie; urgency=medium
 
   * tape: labeling: improve error message for tapes with existing data, making

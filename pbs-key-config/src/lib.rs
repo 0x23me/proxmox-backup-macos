@@ -14,6 +14,16 @@ use pbs_api_types::{Fingerprint, Kdf, KeyInfo};
 
 use pbs_tools::crypt_config::CryptConfig;
 
+const EXPECTED_KEY_LEN: usize = 32;
+
+/// Length of the AES-256-GCM IV prepended to a password protected key.
+const IV_LEN: usize = 16;
+/// Length of the AES-256-GCM tag stored after the IV of a password protected key.
+const TAG_LEN: usize = 16;
+/// Length of the data of a password protected key: IV, tag and the encrypted key, which has the
+/// same length as the plain one.
+const ENCRYPTED_KEY_LEN: usize = IV_LEN + TAG_LEN + EXPECTED_KEY_LEN;
+
 /// Key derivation function configuration
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub enum KeyDerivationConfig {
@@ -33,8 +43,8 @@ pub enum KeyDerivationConfig {
 
 impl KeyDerivationConfig {
     /// Derive a key from provided passphrase
-    pub fn derive_key(&self, passphrase: &[u8]) -> Result<[u8; 32], Error> {
-        let mut key = [0u8; 32];
+    pub fn derive_key(&self, passphrase: &[u8]) -> Result<[u8; EXPECTED_KEY_LEN], Error> {
+        let mut key = [0u8; EXPECTED_KEY_LEN];
 
         match self {
             KeyDerivationConfig::Scrypt { n, r, p, salt } => {
@@ -99,15 +109,15 @@ impl From<&KeyConfig> for KeyInfo {
 
 impl KeyConfig {
     /// Creates a new key using random data, protected by passphrase.
-    pub fn new(passphrase: &[u8], kdf: Kdf) -> Result<([u8; 32], Self), Error> {
-        let mut key = [0u8; 32];
+    pub fn new(passphrase: &[u8], kdf: Kdf) -> Result<([u8; EXPECTED_KEY_LEN], Self), Error> {
+        let mut key = [0u8; EXPECTED_KEY_LEN];
         proxmox_sys::linux::fill_with_random_data(&mut key)?;
         let key_config = Self::with_key(&key, passphrase, kdf)?;
         Ok((key, key_config))
     }
 
     /// Creates a new, unencrypted key.
-    pub fn without_password(raw_key: [u8; 32]) -> Result<Self, Error> {
+    pub fn without_password(raw_key: [u8; EXPECTED_KEY_LEN]) -> Result<Self, Error> {
         // always compute fingerprint
         let crypt_config = CryptConfig::new(raw_key)?;
         let fingerprint = Some(Fingerprint::new(crypt_config.fingerprint()));
@@ -124,11 +134,11 @@ impl KeyConfig {
     }
 
     /// Creates a new instance, protect raw_key with passphrase.
-    pub fn with_key(raw_key: &[u8; 32], passphrase: &[u8], kdf: Kdf) -> Result<Self, Error> {
-        if raw_key.len() != 32 {
-            bail!("got strange key length ({} != 32)", raw_key.len())
-        }
-
+    pub fn with_key(
+        raw_key: &[u8; EXPECTED_KEY_LEN],
+        passphrase: &[u8],
+        kdf: Kdf,
+    ) -> Result<Self, Error> {
         let salt = proxmox_sys::linux::random_data(32)?;
 
         let kdf = match kdf {
@@ -148,8 +158,8 @@ impl KeyConfig {
 
         let cipher = openssl::symm::Cipher::aes_256_gcm();
 
-        let iv = proxmox_sys::linux::random_data(16)?;
-        let mut tag = [0u8; 16];
+        let iv = proxmox_sys::linux::random_data(IV_LEN)?;
+        let mut tag = [0u8; TAG_LEN];
 
         let encrypted_key =
             openssl::symm::encrypt_aead(cipher, &derived_key, Some(&iv), b"", raw_key, &mut tag)?;
@@ -179,6 +189,18 @@ impl KeyConfig {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<KeyConfig, Error> {
         let keydata = file_get_contents(path)?;
         let key_config: KeyConfig = serde_json::from_reader(&keydata[..])?;
+        if key_config.kdf.is_none() && key_config.data.len() != EXPECTED_KEY_LEN {
+            bail!(
+                "unexpected key length ({} != {EXPECTED_KEY_LEN})",
+                key_config.data.len()
+            )
+        } else if key_config.kdf.is_some() && key_config.data.len() != ENCRYPTED_KEY_LEN {
+            bail!(
+                "unexpected encrypted key length ({} != {ENCRYPTED_KEY_LEN})",
+                key_config.data.len()
+            );
+        }
+
         Ok(key_config)
     }
 
@@ -186,7 +208,7 @@ impl KeyConfig {
     pub fn decrypt(
         &self,
         passphrase: &dyn Fn() -> Result<Vec<u8>, Error>,
-    ) -> Result<([u8; 32], i64, Fingerprint), Error> {
+    ) -> Result<([u8; EXPECTED_KEY_LEN], i64, Fingerprint), Error> {
         let raw_data = &self.data;
 
         let key = if let Some(ref kdf) = self.kdf {
@@ -197,12 +219,15 @@ impl KeyConfig {
 
             let derived_key = kdf.derive_key(&passphrase)?;
 
-            if raw_data.len() < 32 {
-                bail!("Unable to decrypt key - short data");
+            if raw_data.len() != ENCRYPTED_KEY_LEN {
+                bail!(
+                    "Unable to decrypt key - unexpected data length {} (expected {ENCRYPTED_KEY_LEN})",
+                    raw_data.len()
+                );
             }
-            let iv = &raw_data[0..16];
-            let tag = &raw_data[16..32];
-            let enc_data = &raw_data[32..];
+            let iv = &raw_data[..IV_LEN];
+            let tag = &raw_data[IV_LEN..IV_LEN + TAG_LEN];
+            let enc_data = &raw_data[IV_LEN + TAG_LEN..];
 
             let cipher = openssl::symm::Cipher::aes_256_gcm();
 
@@ -219,8 +244,12 @@ impl KeyConfig {
             raw_data.clone()
         };
 
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&key);
+        let result: [u8; EXPECTED_KEY_LEN] = key.as_slice().try_into().map_err(|_err| {
+            format_err!(
+                "unexpected key length {} (expected {EXPECTED_KEY_LEN})",
+                key.len(),
+            )
+        })?;
 
         let crypt_config = CryptConfig::new(result)?;
         let fingerprint = Fingerprint::new(crypt_config.fingerprint());
@@ -296,7 +325,7 @@ impl KeyConfig {
 pub fn load_and_decrypt_key(
     path: &std::path::Path,
     passphrase: &dyn Fn() -> Result<Vec<u8>, Error>,
-) -> Result<([u8; 32], i64, Fingerprint), Error> {
+) -> Result<([u8; EXPECTED_KEY_LEN], i64, Fingerprint), Error> {
     decrypt_key(&file_get_contents(path)?, passphrase)
         .with_context(|| format!("failed to load decryption key from {path:?}"))
 }
@@ -305,7 +334,7 @@ pub fn load_and_decrypt_key(
 pub fn decrypt_key(
     mut keydata: &[u8],
     passphrase: &dyn Fn() -> Result<Vec<u8>, Error>,
-) -> Result<([u8; 32], i64, Fingerprint), Error> {
+) -> Result<([u8; EXPECTED_KEY_LEN], i64, Fingerprint), Error> {
     let key_config: KeyConfig = serde_json::from_reader(&mut keydata)?;
     key_config.decrypt(passphrase)
 }
@@ -330,7 +359,7 @@ pub fn rsa_decrypt_key_config(
     rsa: openssl::rsa::Rsa<openssl::pkey::Private>,
     key: &[u8],
     passphrase: &dyn Fn() -> Result<Vec<u8>, Error>,
-) -> Result<([u8; 32], i64, Fingerprint), Error> {
+) -> Result<([u8; EXPECTED_KEY_LEN], i64, Fingerprint), Error> {
     let mut buffer = vec![0u8; rsa.size() as usize];
     let decrypted = rsa
         .private_decrypt(key, &mut buffer, openssl::rsa::Padding::PKCS1)
@@ -378,6 +407,19 @@ fn encrypt_decrypt_test() -> Result<(), Error> {
     assert_eq!(key.created, created);
     assert_eq!(key.data, decrypted);
     assert_eq!(key.fingerprint, Some(fingerprint));
+
+    Ok(())
+}
+
+#[test]
+fn plain_key_length_check() -> Result<(), Error> {
+    let key: [u8; 32] = [0x11; 32];
+    let empty_passphrase = || -> Result<Vec<u8>, Error> { Ok(Vec::new()) };
+
+    let mut key_config = KeyConfig::without_password(key).unwrap();
+    assert!(key_config.decrypt(&empty_passphrase).is_ok());
+    key_config.data = vec![0x11; 31]; // short raw key data
+    assert!(key_config.decrypt(&empty_passphrase).is_err());
 
     Ok(())
 }

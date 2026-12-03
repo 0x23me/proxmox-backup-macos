@@ -72,6 +72,14 @@ Ext.define('PBS.window.CreateZFS', {
                     value: '12',
                     name: 'ashift',
                 },
+                {
+                    xtype: 'proxmoxtextfield',
+                    name: 'recordsize',
+                    fieldLabel: gettext('Record Size'),
+                    allowBlank: true,
+                    validator: PBS.Utils.validateZfsRecordSize,
+                    emptyText: '128k'
+                },
             ],
             columnB: [
                 {
@@ -89,6 +97,7 @@ Ext.define('PBS.window.CreateZFS', {
             xtype: 'displayfield',
             padding: '5 0 0 0',
             userCls: 'pmx-hint',
+            htmlEncode: false,
             value:
                 'Note: ZFS is not compatible with disks backed by a hardware ' +
                 'RAID controller. For details see ' +
