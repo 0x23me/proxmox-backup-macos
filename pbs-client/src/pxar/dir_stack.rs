@@ -40,10 +40,13 @@ impl PxarDir {
         parent: RawFd,
         allow_existing_dirs: bool,
     ) -> Result<BorrowedFd<'_>, Error> {
+        // With the owner's access for now: a folder its owner may not write to or search
+        // could not be filled otherwise, unless root restores. Its own mode is applied with
+        // the rest of its metadata once everything in it is restored.
         if let Err(err) = mkdirat(
             Some(parent),
             self.file_name.as_os_str(),
-            perms_from_metadata(&self.metadata)?,
+            perms_from_metadata(&self.metadata)? | Mode::S_IRWXU,
         ) {
             if !(allow_existing_dirs && err.already_exists()) {
                 return Err(err.into());

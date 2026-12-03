@@ -63,11 +63,6 @@ pub fn apply(
         )
         .context("failed to restore ownership")?;
     }
-    // Unlike Linux, Darwin stores symlink permissions. An O_SYMLINK descriptor
-    // lets fchmod update the link itself without following its target.
-    if flags.contains(Flags::WITH_PERMISSIONS) {
-        nix::sys::stat::fchmod(fd, super::tools::perms_from_metadata(metadata)?)?;
-    }
     if let Some(native) = &native {
         native.restore_attributes(fd, flags)?;
         native.restore_acl(fd, flags)?;
@@ -85,6 +80,14 @@ pub fn apply(
                 proxmox_sys::fs::xattr::fsetxattr(fd, attr.name(), attr.value())?;
             }
         }
+    }
+    // The mode after attributes and ACL: macOS checks the mode on every call that sets an
+    // attribute, also through a descriptor opened for writing, so a file or folder its owner
+    // may not write to would refuse them (EACCES) once the mode is in place.
+    // Unlike Linux, Darwin stores symlink permissions. An O_SYMLINK descriptor
+    // lets fchmod update the link itself without following its target.
+    if flags.contains(Flags::WITH_PERMISSIONS) {
+        nix::sys::stat::fchmod(fd, super::tools::perms_from_metadata(metadata)?)?;
     }
     let times = [
         libc::timespec {

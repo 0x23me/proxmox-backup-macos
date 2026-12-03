@@ -246,13 +246,24 @@ def make(root):
     write(j("script.sh"), b"#!/bin/sh\n")
     os.chmod(j("script.sh"), 0o755)
 
+    # A file and a folder nobody may write to, each with an attribute: macOS refuses to set an
+    # attribute on these once the mode is in place, so a restore has to set the mode last.
+    write(j("read-only.txt"), b"read only\n")
+    set_xattr(j("read-only.txt"), "org.example.note", b"on a read-only file")
+    os.mkdir(j("read-only-dir"))
+    write(j("read-only-dir", "child.txt"), b"child of a read-only folder\n")
+    set_xattr(j("read-only-dir"), "org.example.note", b"on a read-only folder")
+
     # Dates last, deepest first, because creating children changes a folder's dates.
     for dirpath, dirnames, filenames in os.walk(root, topdown=False):
         for name in filenames + dirnames:
             age(os.path.join(dirpath, name))
     age(root)
 
-    # ACLs and flags after the dates: both can block later changes.
+    # Modes that take write access away, ACLs and flags after the dates: all can block later changes.
+    os.chmod(j("read-only.txt"), 0o444)
+    os.chmod(j("read-only-dir", "child.txt"), 0o444)
+    os.chmod(j("read-only-dir"), 0o555)
     subprocess.run(["/bin/chmod", "+a", "everyone deny delete", j("acl-file.txt")], check=True)
     subprocess.run(["/bin/chmod", "+a",
                     "staff allow list,search,add_file,file_inherit,directory_inherit",
@@ -267,6 +278,7 @@ def remove(root):
         return
     subprocess.run(["/usr/bin/chflags", "-R", "nouchg,nohidden", root], capture_output=True)
     subprocess.run(["/bin/chmod", "-R", "-N", root], capture_output=True)
+    subprocess.run(["/bin/chmod", "-R", "u+w", root], capture_output=True)
     shutil.rmtree(root)
 
 
