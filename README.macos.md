@@ -73,7 +73,8 @@ just test-pbs   # round trip, listing, extracting and change detection against a
 Cargo outside the source tree and with an empty environment that puts Apple's linker and `strip`
 first; inside a nix or devenv shell the build otherwise fails with
 `can't find crate for <a procedural macro>`. Rust comes from `PATH`, or from nixpkgs if there is
-none. `tests/macos/pbs.py` names the environment variables `just test-pbs` needs: a repository,
+none; a `rustc` from the nix store is told not to strip, for the same reason, which makes the
+client larger. `tests/macos/pbs.py` names the environment variables `just test-pbs` needs: a repository,
 a namespace and a token with `DatastoreBackup` on it.
 
 Two commands exist only in this fork, for programs that browse a snapshot without mounting it.
@@ -199,6 +200,37 @@ MIT-licensed panic-safe compatibility fork (`vendor/endian-trait-pbs`,
 unsafe array/slice ownership duplication, checks Unicode scalar conversions and
 forbids unsafe code. See its PATCH-NOTES.md and provenance for the exact changes
 and regression coverage. Hickory is Linux-only; macOS uses the system resolver.
+
+## Following upstream
+
+The branch `main` holds Proxmox's releases as snapshots: one commit per release with exactly
+the files of upstream's tag. The port lives on `pbs-mackup`, which merges `main`. So
+`git diff main pbs-mackup` is everything the port changes, and a new release comes in as a
+merge:
+
+```sh
+git branch main <remote>/main      # once, if there is no local main
+just upstream v4.2.15              # snapshot onto main, then merge main, uncommitted
+```
+
+Then, before committing the merge:
+
+1. Resolve what conflicts. Where upstream has taken a fix this repository carried, take
+   upstream's lines and keep only what macOS needs.
+2. `scripts/macos/check-vendor-versions.py` says whether `vendor/proxmox` still has the crate
+   versions `Cargo.toml` asks for. If not, find a commit that has them
+   (`check-vendor-versions.py <commit>`, after `git -C vendor/proxmox fetch`), check it out
+   there, and put its full ID into `scripts/macos/apply-patches.py`. `vendor/pxar`,
+   `vendor/pathpatterns` and `vendor/proxmox-fuse` go the same way when their versions are asked
+   for anew.
+3. `python3 scripts/macos/apply-patches.py` applies the macOS patches to the new commits. One
+   that no longer applies has to be redone against the new source and saved over the old
+   file in `scripts/macos/`.
+4. A crate upstream uses for the first time needs its line under `[patch.crates-io]` in
+   `Cargo.toml`, pointing into `vendor/proxmox`.
+5. `scripts/macos/cargo.sh update --workspace` brings `Cargo.lock` up to date without moving
+   other dependencies.
+6. `just check` builds and runs every test, the ones against a server included.
 
 Proxmox licenses and copyright notices remain in force. Upstream contributions
 should follow Proxmox's contribution and mailing-list process after independent
