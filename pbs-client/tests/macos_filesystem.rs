@@ -6,6 +6,7 @@ use pbs_client::pxar::{darwin_archive::*, *};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Cursor;
+use std::os::darwin::fs::MetadataExt as DarwinMetadataExt;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
@@ -158,6 +159,111 @@ fn native_archive_restore_roundtrip() -> Result<(), Error> {
             bytes
         )
         .is_err()
+    );
+    Ok(())
+}
+
+/// Archives `source` with native metadata and extracts it into `destination`.
+fn archive_and_extract(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), Error> {
+    let scratch = tempfile::tempdir()?;
+    let payloads = NativePayloads::new()?;
+    let archive = scratch.path().join("primary.pxar");
+    let writer = pxar::PxarVariant::Unified(pxar::encoder::sync::StandardWriter::new(
+        File::create(&archive)?,
+    ));
+    let dir = nix::dir::Dir::open(source, OFlag::O_RDONLY | OFlag::O_DIRECTORY, Mode::empty())?;
+    tokio::runtime::Runtime::new()?.block_on(create_archive(
+        dir,
+        PxarWriters::new(writer, None),
+        Flags::DEFAULT,
+        |_| Ok(()),
+        PxarCreateOptions {
+            entries_max: ENCODER_MAX_ENTRIES,
+            native_payloads: Some(payloads.clone()),
+            ..Default::default()
+        },
+        None,
+        None,
+    ))?;
+    let mut auxiliary = Vec::new();
+    payloads.write_archive(&mut auxiliary)?;
+    let restored_payloads = NativePayloads::new()?;
+    let (count, bytes) = payloads.totals();
+    unpack_payloads(
+        pxar::decoder::Decoder::from_std(pxar::PxarVariant::Unified(Cursor::new(&auxiliary)))?,
+        &restored_payloads,
+        count,
+        bytes,
+    )?;
+    let decoder =
+        pxar::decoder::Decoder::from_std(pxar::PxarVariant::Unified(File::open(&archive)?))?;
+    with_restore_payloads(Some(restored_payloads), || {
+        extract_archive(
+            decoder,
+            destination,
+            Flags::DEFAULT,
+            |_| {},
+            PxarExtractOptions {
+                match_list: &[],
+                extract_match_default: true,
+                allow_existing_dirs: false,
+                overwrite_flags: OverwriteFlags::empty(),
+                on_error: None,
+                prelude_path: None,
+            },
+        )
+    })
+}
+
+fn set_flags(path: &std::path::Path, flags: u32) -> Result<(), Error> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    assert_eq!(
+        unsafe { libc::chflags(path.as_ptr(), flags) },
+        0,
+        "chflags {path:?}"
+    );
+    Ok(())
+}
+
+/// macOS sets UF_TRACKED (0x40) on most documents. It belongs to the original inode, so a restore
+/// leaves it out and keeps the user flags next to it, on files and on folders.
+#[test]
+fn restore_leaves_out_document_tracking() -> Result<(), Error> {
+    const UF_HIDDEN: u32 = 0x8000;
+    const UF_TRACKED: u32 = 0x40;
+    let sandbox = tempfile::tempdir()?;
+    let source = sandbox.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("tracked.txt"), b"tracked")?;
+    fs::write(source.join("tracked-hidden.txt"), b"tracked and hidden")?;
+    fs::create_dir(source.join("tracked-folder"))?;
+    fs::write(source.join("tracked-folder/inside.txt"), b"inside")?;
+    set_flags(&source.join("tracked.txt"), UF_TRACKED)?;
+    set_flags(&source.join("tracked-hidden.txt"), UF_TRACKED | UF_HIDDEN)?;
+    set_flags(&source.join("tracked-folder"), UF_TRACKED | UF_HIDDEN)?;
+
+    let destination = sandbox.path().join("restored");
+    archive_and_extract(&source, &destination)?;
+
+    for (name, contents, flags) in [
+        ("tracked.txt", b"tracked".as_slice(), 0),
+        (
+            "tracked-hidden.txt",
+            b"tracked and hidden".as_slice(),
+            UF_HIDDEN,
+        ),
+        ("tracked-folder/inside.txt", b"inside".as_slice(), 0),
+    ] {
+        let restored = destination.join(name);
+        assert_eq!(fs::read(&restored)?, contents, "{name}");
+        assert_eq!(fs::symlink_metadata(&restored)?.st_flags(), flags, "{name}");
+    }
+    assert_eq!(
+        fs::symlink_metadata(destination.join("tracked-folder"))?.st_flags(),
+        UF_HIDDEN
     );
     Ok(())
 }
