@@ -15,7 +15,7 @@ use openssl::symm::{Cipher, Crypter, Mode};
 use serde::{Deserialize, Serialize};
 
 use super::Flags;
-use super::darwin_metadata::{Acl, BirthTime, ForkReader, ForkWriter};
+use super::darwin_metadata::{Acl, BirthTime, ForkReader, ForkWriter, SYSTEM_MANAGED_FLAGS};
 
 const PREFIX: &str = "user.proxmox.macos.v1";
 const PART: usize = 60 * 1024;
@@ -646,9 +646,9 @@ impl NativeMetadata {
         Ok(self.birthtime.apply(fd)?)
     }
     pub fn restore_flags(&self, fd: RawFd) -> Result<(), Error> {
-        // Compression is a physical representation: file reads already yielded
-        // decompressed data. Never apply UF_COMPRESSED to that plain data.
-        let flags = self.flags & !0x20;
+        // Compression and document tracking belong to the original file on its volume, not to
+        // the data: never apply UF_COMPRESSED to plain data or UF_TRACKED to a new inode.
+        let flags = self.flags & !SYSTEM_MANAGED_FLAGS;
         super::darwin_metadata::apply_user_flags(fd, flags)?;
         Ok(())
     }

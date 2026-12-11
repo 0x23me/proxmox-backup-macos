@@ -67,6 +67,10 @@ RESOURCE_FORK = "com.apple.ResourceFork"
 # that started it, depending on that app, and keeps its own access list. Neither is the client's
 # to restore, so a restored tree may differ from its source in them.
 SYSTEM_ATTRIBUTES = ("com.apple.provenance", "com.apple.macl")
+# Flags that say how macOS stores or follows a file: compressed, and tracked (document ID).
+# The client leaves them out on restore, so they are not compared.
+UF_TRACKED = 0x40
+SYSTEM_FLAGS = stat.UF_COMPRESSED | UF_TRACKED
 
 libc.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 libc.listxattr.restype = ctypes.c_ssize_t
@@ -220,6 +224,8 @@ def make(root):
     # BSD flags.
     write(j("hidden.txt"), b"hidden\n")
     write(j("locked.txt"), b"locked\n")
+    # Document tracking, which macOS sets on most documents: must restore, without the flag.
+    write(j("tracked.txt"), b"tracked\n")
 
     # ACLs: one on a file, an inherited one on a folder.
     write(j("acl-file.txt"), b"acl\n")
@@ -270,6 +276,7 @@ def make(root):
                     j("acl-dir")], check=True)
     os.chflags(j("hidden.txt"), stat.UF_HIDDEN)
     os.chflags(j("locked.txt"), stat.UF_IMMUTABLE)
+    os.chflags(j("tracked.txt"), UF_TRACKED | stat.UF_HIDDEN)
 
 
 def remove(root):
@@ -298,7 +305,7 @@ def scan(root):
             "mode": stat.S_IMODE(st.st_mode),
             "uid": st.st_uid,
             "gid": st.st_gid,
-            "flags": st.st_flags,
+            "flags": st.st_flags & ~SYSTEM_FLAGS,
             "inode": (st.st_dev, st.st_ino),
             "nlink": st.st_nlink,
             "acl": acl_text(path),
@@ -376,6 +383,8 @@ def selftest():
             "tag": "com.apple.metadata:_kMDItemUserTags" in fixture[b"downloaded.pdf"]["xattrs"],
             "BSD flags": fixture[b"hidden.txt"]["flags"] & stat.UF_HIDDEN and
                          fixture[b"locked.txt"]["flags"] & stat.UF_IMMUTABLE,
+            "tracked flag": os.lstat(os.path.join(src, "tracked.txt")).st_flags & UF_TRACKED and
+                            fixture[b"tracked.txt"]["flags"] & stat.UF_HIDDEN,
             "ACL on file": "deny" in fixture[b"acl-file.txt"]["acl"],
             "inherited ACL": "allow" in fixture[b"acl-dir"]["acl"],
             "hard link": hardlink_groups(fixture) == [[b"link-a", b"link-b"]],
@@ -565,10 +574,15 @@ def test_catalog_extract(server, work, state):
 
     server.run("catalog", "extract", snapshot, "fixture.pxar", "names/nfd", file_target)
     server.run("catalog", "extract", snapshot, "fixture.pxar", "downloaded.pdf", file_target)
-    check(sorted(os.listdir(file_target)) == ["downloaded.pdf", "nfd"], f"target holds {os.listdir(file_target)}")
-    file_diffs, _ = compare(os.path.join(src, "downloaded.pdf"), os.path.join(file_target, "downloaded.pdf"),
-                            SYSTEM_ATTRIBUTES)
-    check(not file_diffs, "file differs: " + "; ".join(file_diffs[:5]))
+    # What PBS Mackup's sample check and single-file restores do with a tracked document.
+    server.run("catalog", "extract", snapshot, "fixture.pxar", "tracked.txt", file_target)
+    check(sorted(os.listdir(file_target)) == ["downloaded.pdf", "nfd", "tracked.txt"],
+          f"target holds {os.listdir(file_target)}")
+    for name in ("downloaded.pdf", "tracked.txt"):
+        file_diffs, _ = compare(os.path.join(src, name), os.path.join(file_target, name), SYSTEM_ATTRIBUTES)
+        check(not file_diffs, f"{name} differs: " + "; ".join(file_diffs[:5]))
+    check(not os.lstat(os.path.join(file_target, "tracked.txt")).st_flags & UF_TRACKED,
+          "tracked.txt was restored with UF_TRACKED")
 
     status, _, err = server.run("catalog", "extract", snapshot, "fixture.pxar", "nope", folder_target, ok=False)
     check(status != 0 and "no such path" in err, f"missing path gave status {status}")

@@ -18,6 +18,11 @@ const MAX_ACL_ENTRIES: usize = 128;
 const RESOURCE_FORK: &std::ffi::CStr = c"com.apple.ResourceFork";
 const MAX_POSITIONAL_FORK: u64 = u32::MAX as u64 + 1;
 const RESTORABLE_USER_FLAGS: u32 = 0x800f; // NODUMP, IMMUTABLE, APPEND, OPAQUE, HIDDEN
+/// Flags that describe how macOS stores or follows a file, not the file itself, so a restore
+/// leaves them out: UF_COMPRESSED (0x20) is a physical representation (reads already yield the
+/// decompressed data) and UF_TRACKED (0x40) ties the original inode to a document ID that a
+/// restored copy doesn't have; macOS sets it again when an app starts tracking the copy.
+pub(crate) const SYSTEM_MANAGED_FLAGS: u32 = 0x20 | 0x40;
 
 unsafe extern "C" {
     fn acl_init(count: i32) -> *mut c_void;
@@ -276,13 +281,15 @@ impl BirthTime {
 }
 
 /// Apply only user flags with ordinary filesystem semantics, and only after
-/// writing data, forks, ownership, ACLs and timestamps. System/synthetic flags,
-/// compression representation and document tracking need explicit policies.
+/// writing data, forks, ownership, ACLs and timestamps. Callers drop
+/// `SYSTEM_MANAGED_FLAGS` first; any other system or synthetic flag still needs an
+/// explicit policy.
 pub(crate) fn apply_user_flags(fd: RawFd, flags: u32) -> io::Result<()> {
-    if flags & !RESTORABLE_USER_FLAGS != 0 {
+    let unsupported = flags & !RESTORABLE_USER_FLAGS;
+    if unsupported != 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Darwin flags require an explicit restore policy",
+            format!("Darwin flags {unsupported:#x} require an explicit restore policy"),
         ));
     }
     checked(unsafe { libc::fchflags(fd, flags) })
