@@ -338,3 +338,39 @@ fn reject_destination_name_alias_before_truncation() -> Result<(), Error> {
     assert_eq!(fs::read(destination.join("Case"))?, b"safe");
     Ok(())
 }
+
+/// Darwin needs write permission to set an xattr, and macOS gives most files at least one
+/// (com.apple.provenance, quarantine, tags), so read-only files (git objects, toolchains)
+/// must get their mode after their attributes.
+#[test]
+fn read_only_files_with_attributes_restore() -> Result<(), Error> {
+    let sandbox = tempfile::tempdir()?;
+    let source = sandbox.path().join("source");
+    fs::create_dir(&source)?;
+    for (name, mode) in [("read-only", 0o444), ("read-only-executable", 0o555)] {
+        let path = source.join(name);
+        fs::write(&path, name)?;
+        proxmox_sys::fs::xattr::fsetxattr(
+            File::open(&path)?.as_raw_fd(),
+            &CString::new("user.test")?,
+            b"attribute",
+        )?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+    let destination = sandbox.path().join("restored");
+    archive_and_extract(&source, &destination)?;
+    for (name, mode) in [("read-only", 0o444), ("read-only-executable", 0o555)] {
+        let restored = destination.join(name);
+        assert_eq!(fs::read(&restored)?, name.as_bytes(), "{name}");
+        assert_eq!(fs::metadata(&restored)?.mode() & 0o777, mode, "{name}");
+        assert_eq!(
+            proxmox_sys::fs::xattr::fgetxattr(
+                File::open(&restored)?.as_raw_fd(),
+                &CString::new("user.test")?
+            )?,
+            b"attribute",
+            "{name}"
+        );
+    }
+    Ok(())
+}
