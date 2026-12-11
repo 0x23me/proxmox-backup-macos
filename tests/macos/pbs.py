@@ -574,10 +574,15 @@ def test_catalog_extract(server, work, state):
 
     server.run("catalog", "extract", snapshot, "fixture.pxar", "names/nfd", file_target)
     server.run("catalog", "extract", snapshot, "fixture.pxar", "downloaded.pdf", file_target)
-    check(sorted(os.listdir(file_target)) == ["downloaded.pdf", "nfd"], f"target holds {os.listdir(file_target)}")
-    file_diffs, _ = compare(os.path.join(src, "downloaded.pdf"), os.path.join(file_target, "downloaded.pdf"),
-                            SYSTEM_ATTRIBUTES)
-    check(not file_diffs, "file differs: " + "; ".join(file_diffs[:5]))
+    # What PBS Mackup's sample check and single-file restores do with a tracked document.
+    server.run("catalog", "extract", snapshot, "fixture.pxar", "tracked.txt", file_target)
+    check(sorted(os.listdir(file_target)) == ["downloaded.pdf", "nfd", "tracked.txt"],
+          f"target holds {os.listdir(file_target)}")
+    for name in ("downloaded.pdf", "tracked.txt"):
+        file_diffs, _ = compare(os.path.join(src, name), os.path.join(file_target, name), SYSTEM_ATTRIBUTES)
+        check(not file_diffs, f"{name} differs: " + "; ".join(file_diffs[:5]))
+    check(not os.lstat(os.path.join(file_target, "tracked.txt")).st_flags & UF_TRACKED,
+          "tracked.txt was restored with UF_TRACKED")
 
     status, _, err = server.run("catalog", "extract", snapshot, "fixture.pxar", "nope", folder_target, ok=False)
     check(status != 0 and "no such path" in err, f"missing path gave status {status}")

@@ -244,6 +244,18 @@ fn restore_leaves_out_document_tracking() -> Result<(), Error> {
     set_flags(&source.join("tracked.txt"), UF_TRACKED)?;
     set_flags(&source.join("tracked-hidden.txt"), UF_TRACKED | UF_HIDDEN)?;
     set_flags(&source.join("tracked-folder"), UF_TRACKED | UF_HIDDEN)?;
+    // The fixture really carries the flags, so the test can't pass without exercising them.
+    for (name, flags) in [
+        ("tracked.txt", UF_TRACKED),
+        ("tracked-hidden.txt", UF_TRACKED | UF_HIDDEN),
+        ("tracked-folder", UF_TRACKED | UF_HIDDEN),
+    ] {
+        assert_eq!(
+            fs::symlink_metadata(source.join(name))?.st_flags(),
+            flags,
+            "{name}"
+        );
+    }
 
     let destination = sandbox.path().join("restored");
     archive_and_extract(&source, &destination)?;

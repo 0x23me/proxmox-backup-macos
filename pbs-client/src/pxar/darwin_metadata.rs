@@ -285,10 +285,11 @@ impl BirthTime {
 /// `SYSTEM_MANAGED_FLAGS` first; any other system or synthetic flag still needs an
 /// explicit policy.
 pub(crate) fn apply_user_flags(fd: RawFd, flags: u32) -> io::Result<()> {
-    if flags & !RESTORABLE_USER_FLAGS != 0 {
+    let unsupported = flags & !RESTORABLE_USER_FLAGS;
+    if unsupported != 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Darwin flags require an explicit restore policy",
+            format!("Darwin flags {unsupported:#x} require an explicit restore policy"),
         ));
     }
     checked(unsafe { libc::fchflags(fd, flags) })
