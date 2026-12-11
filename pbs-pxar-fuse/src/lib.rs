@@ -88,8 +88,11 @@ impl Session {
         verbose: bool,
         path: &Path,
     ) -> Result<Self, Error> {
-        let fuse = Fuse::builder("pxar-mount")?
-            .debug()
+        let mut builder = Fuse::builder("pxar-mount")?;
+        if verbose {
+            builder = builder.debug();
+        }
+        let fuse = builder
             .options_os(options)?
             .enable_readdirplus()
             .enable_read()

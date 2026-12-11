@@ -21,13 +21,14 @@ serde_json.workspace = true
 
 proxmox-http.workspace = true
 proxmox-lang.workspace = true
-proxmox-notify.workspace = true
+proxmox-notify = { workspace = true, features = [ "pbs-context", "legacy-matchers", "api-impl", "api-types" ] }
 proxmox-router = { workspace = true, default-features = false }
 proxmox-product-config.workspace = true
 proxmox-s3-client.workspace = true
 proxmox-schema.workspace = true
 proxmox-section-config.workspace = true
 proxmox-shared-memory.workspace = true
+proxmox-simple-config.workspace = true
 proxmox-sys = { workspace = true, features = [ "acl", "crypt", "timer" ] }
 proxmox-time.workspace = true
 proxmox-uuid.workspace = true

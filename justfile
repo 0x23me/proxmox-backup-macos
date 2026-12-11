@@ -32,3 +32,7 @@ test-pbs: build
 
 # Everything
 check: test test-pbs
+
+# Bring an upstream release in, for example `just upstream v4.2.15` (README.macos.md, "Following upstream")
+upstream tag:
+    scripts/macos/import-upstream.sh {{tag}}

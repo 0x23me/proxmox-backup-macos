@@ -4,11 +4,13 @@ use proxmox_apt_api_types::{
     APTChangeRepositoryOptions, APTGetChangelogOptions, APTRepositoriesResult, APTRepositoryHandle,
     APTUpdateInfo, APTUpdateOptions, HostProduct,
 };
+use proxmox_apt_history::{PackageChange, PrefetchSummary, TransactionChangelog};
 use proxmox_config_digest::ConfigDigest;
 use proxmox_http::ProxyConfig;
 use proxmox_rest_server::WorkerTask;
 use proxmox_router::{
-    Permission, Router, RpcEnvironment, RpcEnvironmentType, SubdirMap, list_subdirs_api_method,
+    ApiMethod, Permission, Router, RpcEnvironment, RpcEnvironmentType, SubdirMap,
+    list_subdirs_api_method,
 };
 use proxmox_schema::api;
 use proxmox_sys::fs::{CreateOptions, replace_file};
@@ -16,6 +18,12 @@ use proxmox_sys::fs::{CreateOptions, replace_file};
 use pbs_api_types::{NODE_SCHEMA, PRIV_SYS_AUDIT, PRIV_SYS_MODIFY, UPID_SCHEMA};
 
 use pbs_config::node;
+
+/// Where the downloaded changelogs of pending updates are kept.
+const UPDATE_CHANGELOG_CACHE_DIR: &str = concat!(
+    pbs_buildcfg::PROXMOX_BACKUP_CACHE_DIR_M!(),
+    "/apt-changelogs"
+);
 
 #[api(
     input: {
@@ -40,6 +48,58 @@ use pbs_config::node;
 /// List available APT updates
 pub fn apt_update_available() -> Result<Vec<APTUpdateInfo>, Error> {
     proxmox_apt::list_available_apt_update(pbs_buildcfg::APT_PKG_STATE_FN)
+}
+
+#[api(
+    input: {
+        properties: {
+            node: { schema: NODE_SCHEMA },
+        },
+    },
+    returns: {
+        description: "Changelog entries for pending updates, grouped by source package.",
+        type: Array,
+        items: { type: TransactionChangelog },
+    },
+    protected: true,
+    access: {
+        permission: &Permission::Privilege(&[], PRIV_SYS_MODIFY, false),
+    },
+)]
+/// Get the changelog entries for pending updates.
+async fn apt_update_changelogs() -> Result<Vec<TransactionChangelog>, Error> {
+    tokio::task::spawn_blocking(|| {
+        Ok(proxmox_apt_history::get_update_changelogs(
+            pending_update_changes()?,
+            UPDATE_CHANGELOG_CACHE_DIR.as_ref(),
+        ))
+    })
+    .await?
+}
+
+fn pending_update_changes() -> Result<Vec<PackageChange>, Error> {
+    let updates = proxmox_apt::list_available_apt_update(pbs_buildcfg::APT_PKG_STATE_FN)?;
+    Ok(updates
+        .into_iter()
+        .map(|update| {
+            PackageChange::pending_update(
+                update.package,
+                Some(update.arch),
+                update.old_version,
+                update.version,
+            )
+        })
+        .collect())
+}
+
+/// Downloads the changelogs of the pending updates into the cache of the update-changelogs
+/// endpoint, if it got used in the last 30 days. Returns `None` if it did not run.
+pub fn prefetch_update_changelogs() -> Result<Option<PrefetchSummary>, Error> {
+    proxmox_apt_history::prefetch_update_changelogs(
+        pending_update_changes()?,
+        UPDATE_CHANGELOG_CACHE_DIR.as_ref(),
+    )
+    .map_err(Error::msg)
 }
 
 pub fn update_apt_proxy_config(proxy_config: Option<&ProxyConfig>) -> Result<(), Error> {
@@ -278,10 +338,31 @@ pub fn change_repository(
     proxmox_apt::change_repository(&path, index, &options, digest)
 }
 
+const API_METHOD_APT_HISTORY: ApiMethod = proxmox_apt_history::api::API_METHOD_LIST_HISTORY
+    .access(None, &Permission::Privilege(&[], PRIV_SYS_AUDIT, false));
+
+const API_METHOD_APT_TERMLOG: ApiMethod = proxmox_apt_history::api::API_METHOD_GET_TERM_LOG.access(
+    None,
+    &Permission::Privilege(&["system", "log"], PRIV_SYS_AUDIT, false),
+);
+
+const API_METHOD_APT_INSTALLED_CHANGELOG: ApiMethod =
+    proxmox_deb_changelog::api::API_METHOD_GET_INSTALLED_CHANGELOG
+        .access(None, &Permission::Privilege(&[], PRIV_SYS_AUDIT, false));
+
+const API_METHOD_APT_TRANSACTION_CHANGELOGS: ApiMethod =
+    proxmox_apt_history::api::API_METHOD_GET_TRANSACTION_CHANGELOGS
+        .access(None, &Permission::Privilege(&[], PRIV_SYS_AUDIT, false));
+
 const SUBDIRS: SubdirMap = &[
     (
         "changelog",
         &Router::new().get(&API_METHOD_APT_GET_CHANGELOG),
+    ),
+    ("history", &Router::new().get(&API_METHOD_APT_HISTORY)),
+    (
+        "installed-changelog",
+        &Router::new().get(&API_METHOD_APT_INSTALLED_CHANGELOG),
     ),
     (
         "repositories",
@@ -290,11 +371,20 @@ const SUBDIRS: SubdirMap = &[
             .post(&API_METHOD_CHANGE_REPOSITORY)
             .put(&API_METHOD_ADD_REPOSITORY),
     ),
+    ("termlog", &Router::new().get(&API_METHOD_APT_TERMLOG)),
+    (
+        "transaction-changelogs",
+        &Router::new().get(&API_METHOD_APT_TRANSACTION_CHANGELOGS),
+    ),
     (
         "update",
         &Router::new()
             .get(&API_METHOD_APT_UPDATE_AVAILABLE)
             .post(&API_METHOD_APT_UPDATE_DATABASE),
+    ),
+    (
+        "update-changelogs",
+        &Router::new().get(&API_METHOD_APT_UPDATE_CHANGELOGS),
     ),
     ("versions", &Router::new().get(&API_METHOD_GET_VERSIONS)),
 ];

@@ -6,7 +6,7 @@ import sys
 
 root = Path(__file__).resolve().parents[2]
 patches = [
-    ("proxmox", "9b5bf494b1759adc0b2db477411a573edf7bce8c", name)
+    ("proxmox", "1dbe7cc8d512757b1b49aa920999e7be169fea16", name)
     for name in ("proxmox-time-darwin.patch", "proxmox-sys-darwin-xattrs.patch",
                  "proxmox-sys-darwin-platform.patch", "proxmox-compression-darwin.patch",
                  "proxmox-uuid-darwin.patch", "proxmox-sys-darwin-directories.patch", "proxmox-sys-mmap-alignment.patch",

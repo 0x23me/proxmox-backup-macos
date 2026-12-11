@@ -60,7 +60,7 @@ async fn run() -> Result<(), Error> {
     proxmox_backup::server::create_state_dir()?;
     proxmox_backup::server::create_active_operations_dir()?;
     proxmox_backup::server::jobstate::create_jobstate_dir()?;
-    proxmox_backup::server::notifications::create_spool_dir()?;
+    proxmox_backup::server::notifications::create_notification_dirs()?;
     proxmox_backup::tape::create_tape_status_dir()?;
     proxmox_backup::tape::create_drive_state_dir()?;
     proxmox_backup::tape::create_changer_state_dir()?;
@@ -77,17 +77,19 @@ async fn run() -> Result<(), Error> {
     let _ = csrf_secret(); // load with lazy_static
 
     proxmox_backup::auth_helpers::setup_auth_context(true);
-    proxmox_backup::server::notifications::init()?;
     let mut command_sock = proxmox_daemon::command_socket::CommandSocket::new(backup_user.gid);
 
     proxmox_acme_api::init(configdir!("/acme"), true)?;
+    proxmox_access_log::init_access_log_api(pbs_buildcfg::API_ACCESS_LOG_FN)?;
 
     let dir_opts = CreateOptions::new()
         .owner(backup_user.uid)
-        .group(backup_user.gid);
+        .group(backup_user.gid)
+        .perm(nix::sys::stat::Mode::from_bits_truncate(0o700));
     let file_opts = CreateOptions::new()
         .owner(backup_user.uid)
         .group(backup_user.gid);
+    let log_file_opts = file_opts.perm(nix::sys::stat::Mode::from_bits_truncate(0o640));
 
     let config = ApiConfig::new(pbs_buildcfg::JS_DIR, RpcEnvironmentType::PRIVILEGED)
         .index_handler_func(|_, _| get_index())
@@ -97,13 +99,13 @@ async fn run() -> Result<(), Error> {
         .enable_access_log(
             pbs_buildcfg::API_ACCESS_LOG_FN,
             Some(dir_opts),
-            Some(file_opts),
+            Some(log_file_opts),
             &mut command_sock,
         )?
         .enable_auth_log(
             pbs_buildcfg::API_AUTH_LOG_FN,
             Some(dir_opts),
-            Some(file_opts),
+            Some(log_file_opts),
             &mut command_sock,
         )?;
 
